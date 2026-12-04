@@ -65,7 +65,7 @@
 use serde_json::{json, Value};
 use smallvec::SmallVec;
 pub use sts2_core::potions::CharacterId;
-use sts2_core::run_manager::{Phase, RunManager};
+use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::{Action, CombatState};
 use sts2_wire::emit::names::{character_str, phase_str, result_str};
 use sts2_wire::emit::run_manager as emit_rm;
@@ -514,6 +514,17 @@ pub fn observe(
     seed: i64,
     ascension: i64,
 ) -> Value {
+    observe_surface(rm, phase, surface, seed, ascension, true)
+}
+
+fn observe_surface(
+    rm: &mut RunManager,
+    phase: &str,
+    surface: Option<&str>,
+    seed: i64,
+    ascension: i64,
+    serialize_map: bool,
+) -> Value {
     let deck = emit_rm::master_deck_detailed(rm);
     let mut o = pyjson::obj();
     o.insert("phase".into(), json!(phase));
@@ -527,7 +538,10 @@ pub fn observe(
     );
     o.insert("relics".into(), json!(emit_rm::relics(rm)));
     o.insert("potions".into(), json!(emit_rm::potions(rm)));
-    o.insert("map".into(), emit_rm::full_map(rm));
+    // The native tokenizer already freezes this map at its first read on each floor.
+    if serialize_map {
+        o.insert("map".into(), emit_rm::full_map(rm));
+    }
     o.insert("map_coord".into(), json!(emit_rm::map_coord(rm)));
     // metrics_snapshot
     o.insert("ascension".into(), json!(obs_ascension(rm)));
@@ -836,17 +850,17 @@ pub struct CombatClasses {
 ///
 /// A schema error, or an action the belief view cannot apply.
 pub fn combat_keys(bv: &CombatState, d_bv: &Value, acts: &[Value]) -> R<Vec<String>> {
-    let deck = get_null(d_bv, "deck");
-    let hand = list_or_empty(&deck, "hand");
-    let player = get_null(d_bv, "player");
-    let pots = list_or_empty(&player, "potions");
+    let deck = get(d_bv, "deck").unwrap_or(&Value::Null);
+    let hand = list_or_empty(deck, "hand");
+    let player = get(d_bv, "player").unwrap_or(&Value::Null);
+    let pots = list_or_empty(player, "potions");
     let choice = sts2_wire::emit::pending_choice(bv);
     let shared: Option<std::collections::HashSet<usize>> = match choice.as_ref() {
         Some(ch) if truthy(ch) => {
             let mut sel: Vec<(usize, Vec<String>)> = Vec::new();
             for (i, a) in acts.iter().enumerate() {
                 if action_name(a) == "choose" {
-                    sel.push((i, ct::selected_keys(a, ch, &deck).map_err(schema)?));
+                    sel.push((i, ct::selected_keys(a, ch, deck).map_err(schema)?));
                 }
             }
             let mut n: std::collections::BTreeMap<&Vec<String>, usize> =
@@ -872,11 +886,11 @@ pub fn combat_keys(bv: &CombatState, d_bv: &Value, acts: &[Value]) -> R<Vec<Stri
         let _ = sts2_core::apply(&mut c, act);
         snapshot::choose_outcome_key(&c).map_err(SchemaError)
     };
-    let keys = ct::combat_class_keys(acts, hand, pots, choice.as_ref(), &mut outcome, &deck)
+    let keys = ct::combat_class_keys(acts, hand, pots, choice.as_ref(), &mut outcome, deck)
         .map_err(schema)?;
     // GH #1407: another character's fight also splits a play on a star cost
     // that is not the printed one. An Ironclad fight keeps the schema's.
-    let stars = get(&player, "class")
+    let stars = get(player, "class")
         .and_then(Value::as_str)
         .is_some_and(|c| c != BASE_CLASS);
     let mut out = Vec::with_capacity(keys.len());
@@ -896,6 +910,305 @@ pub fn combat_keys(bv: &CombatState, d_bv: &Value, acts: &[Value]) -> R<Vec<Stri
         out.push(k);
     }
     Ok(out)
+}
+
+/// Policy-only turn with no pending choice. Canonical face text is cached with the numeric card features.
+fn record_plain_history(log: &mut IntentLog, bv: &CombatState, wire: &Value, round: i64) -> R<()> {
+    if log.last_round == Some(round) {
+        return Ok(());
+    }
+    // The regular live-enemy path needs only the three fields the history consumes.
+    // The existing snapshot path handles dead-enemy power removal.
+    if wire.is_null()
+        && bv.enemy_uids.iter().all(|uid| {
+            sts2_core::creature_by_id(&bv.creatures, uid.0)
+                .is_some_and(|c| c.current_hp > 0 && c.species.is_some())
+        })
+    {
+        log.last_round = Some(round);
+        for uid in &bv.enemy_uids {
+            let creature = sts2_core::creature_by_id(&bv.creatures, uid.0).unwrap();
+            let head = creature.intent.map_or_else(
+                || json!({"kind": "NONE"}),
+                |intent| sts2_wire::emit::combat::policy_head_intent(intent, bv, *uid),
+            );
+            log.record(
+                round,
+                uid.0.get().to_string(),
+                json!(creature.species.unwrap().python_name()),
+                head,
+            );
+        }
+        return Ok(());
+    }
+    let owned;
+    let src = if wire.is_null() {
+        owned = sts2_wire::emit::combat::policy_without_piles(bv).map_err(|e| e.to_string())?;
+        &owned
+    } else {
+        wire
+    };
+    let corpse = snapshot::with_corpse_intents(bv, src);
+    log.update(&snapshot::history_view(
+        corpse.as_ref().unwrap_or(src),
+        round,
+    ));
+    Ok(())
+}
+fn turn_classes(
+    legal: &[Value],
+    piles: &snapshot::native_piles::Piles,
+    wire: &Value,
+    bv: &CombatState,
+) -> R<CombatClasses> {
+    let (dtype, kinds) = ct::classify_combat(legal, false).map_err(schema)?;
+    let potions = wire
+        .get("player")
+        .and_then(|p| p.get("potions"))
+        .and_then(Value::as_array);
+    let mut keys = Vec::with_capacity(legal.len());
+    for (i, (a, &kind)) in legal.iter().zip(&kinds).enumerate() {
+        let target = a.get("target_index").unwrap_or(&Value::Null);
+        let key = match kind {
+            ak::PLAY | ak::PLAY_TARGET => {
+                let ci = a
+                    .get("card_index")
+                    .and_then(Value::as_u64)
+                    .ok_or("play without card index")? as usize;
+                let h = piles.hand.get(ci).ok_or("play outside hand")?;
+                let k = format!("[\"play\", {}, {}]", h.face.escaped, pyjson::dumps(target));
+                if h.variables.iter().all(|v| *v == 0) {
+                    k
+                } else {
+                    let mut fv = serde_json::Map::new();
+                    for (j, &v) in h.variables.iter().enumerate() {
+                        if v != 0 {
+                            let name = FACE_VARS.get(j).copied().unwrap_or("generic");
+                            fv.insert(name.into(), v.into());
+                        }
+                    }
+                    pyjson::dumps(&json!([k, fv]))
+                }
+            }
+            ak::POTION | ak::POTION_TARGET => {
+                let id = a
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .and_then(|slot| potions?.get(slot as usize));
+                if wire.is_null() {
+                    let slot = a
+                        .get("slot")
+                        .and_then(Value::as_u64)
+                        .and_then(|j| bv.player.potions.get(j as usize))
+                        .map(|p| p.python_name());
+                    pyjson::dumps(&json!(["potion", slot, target]))
+                } else {
+                    pyjson::dumps(&json!(["potion", id, target]))
+                }
+            }
+            _ => pyjson::dumps(&json!([ct::kind_name(kind), i])),
+        };
+        keys.push(key);
+    }
+    let (classes, members) = ct::classes_from_keys(&keys);
+    Ok(CombatClasses {
+        dtype,
+        kinds,
+        obs_actions: legal.to_vec(),
+        classes,
+        members,
+        keys,
+    })
+}
+
+// The headless numerical runner needs class representatives but never consumes their display strings.
+fn numerical_classes(
+    legal: &[Value],
+    piles: &snapshot::native_piles::Piles,
+    bv: &CombatState,
+) -> R<CombatClasses> {
+    #[derive(PartialEq)]
+    enum Key {
+        Card(usize, [i32; 8], Option<u64>),
+        Potion(Option<&'static str>, Option<u64>),
+        Individual(usize),
+    }
+    let (dtype, kinds) = ct::classify_combat(legal, false).map_err(schema)?;
+    let mut unique = Vec::new();
+    let mut classes = Vec::with_capacity(legal.len());
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for (i, (&kind, a)) in kinds.iter().zip(legal).enumerate() {
+        let target = a.get("target_index").and_then(Value::as_u64);
+        let k = match kind {
+            ak::PLAY | ak::PLAY_TARGET => {
+                let c = a
+                    .get("card_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|j| piles.hand.get(j as usize))
+                    .ok_or("missing visible card")?;
+                Key::Card(
+                    std::sync::Arc::as_ptr(&c.face) as usize,
+                    c.variables,
+                    target,
+                )
+            }
+            ak::POTION | ak::POTION_TARGET => Key::Potion(
+                a.get("slot")
+                    .and_then(Value::as_u64)
+                    .and_then(|j| bv.player.potions.get(j as usize))
+                    .map(|p| p.python_name()),
+                target,
+            ),
+            _ => Key::Individual(i),
+        };
+        let group = unique
+            .iter()
+            .position(|prior| prior == &k)
+            .unwrap_or_else(|| {
+                let n = unique.len();
+                unique.push(k);
+                members.push(Vec::new());
+                n
+            });
+        classes.push(group);
+        members[group].push(i);
+    }
+    Ok(CombatClasses {
+        dtype,
+        kinds,
+        classes,
+        members,
+        keys: Vec::new(),
+        obs_actions: legal.to_vec(),
+    })
+}
+fn simple_combat_menu(rm: &RunManager) -> Option<Vec<RunAction>> {
+    let fight = rm.combat.as_ref()?;
+    if fight.pending_choice.is_some()
+        || !fight.allies.is_empty()
+        || fight.phase != sts2_core::CombatPhase::PlayerPlayPhase
+    {
+        return None;
+    }
+    let mut out = rm.get_available_actions();
+    let mut end = false;
+    for action in &out {
+        match action {
+            RunAction::PlayCard { .. }
+            | RunAction::DrinkPotion { .. }
+            | RunAction::DiscardPotion { .. } => (),
+            RunAction::EndTurn => end = true,
+            _ => return None,
+        }
+    }
+    out.retain(|a| !matches!(a, RunAction::DiscardPotion { .. }));
+    end.then_some(out)
+}
+fn bridge_plain(a: RunAction) -> Value {
+    let core = match a {
+        RunAction::PlayCard { hand_idx, target } => sts2_core::Action::PlayCard {
+            hand_index: hand_idx as u8,
+            target: target.map(|v| v as u8),
+        },
+        RunAction::DrinkPotion {
+            potion_slot,
+            target,
+        } => sts2_core::Action::DrinkPotion {
+            potion_slot: potion_slot as u8,
+            target: target.map(|v| v as u8),
+        },
+        RunAction::EndTurn => sts2_core::Action::EndTurn,
+        _ => unreachable!("only plain actions enter this path"),
+    };
+    sts2_wire::emit::combat::combat_action_to_value(&core)
+}
+fn menu_classes(
+    menu: &[RunAction],
+    piles: &snapshot::native_piles::Piles,
+    bv: &CombatState,
+) -> R<CombatClasses> {
+    #[derive(PartialEq)]
+    enum Key {
+        Play(usize, [i32; 8], Option<u32>),
+        Potion(Option<&'static str>, Option<u32>),
+        End,
+    }
+    let mut keys = Vec::new();
+    let mut kinds = Vec::with_capacity(menu.len());
+    let mut classes = Vec::with_capacity(menu.len());
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for (i, a) in menu.iter().enumerate() {
+        let (kind, key) = match a {
+            RunAction::PlayCard { hand_idx, target } => {
+                let card = piles.hand.get(*hand_idx).ok_or("play outside hand")?;
+                (
+                    if target.is_some() {
+                        ak::PLAY_TARGET
+                    } else {
+                        ak::PLAY
+                    },
+                    Key::Play(
+                        std::sync::Arc::as_ptr(&card.face) as usize,
+                        card.variables,
+                        *target,
+                    ),
+                )
+            }
+            RunAction::DrinkPotion {
+                potion_slot,
+                target,
+            } => (
+                if target.is_some() {
+                    ak::POTION_TARGET
+                } else {
+                    ak::POTION
+                },
+                Key::Potion(
+                    bv.player.potions.get(*potion_slot).map(|v| v.python_name()),
+                    *target,
+                ),
+            ),
+            RunAction::EndTurn => (ak::END_TURN, Key::End),
+            _ => return Err("unexpected run action".into()),
+        };
+        kinds.push(kind);
+        let g = keys.iter().position(|k| *k == key).unwrap_or_else(|| {
+            let n = keys.len();
+            keys.push(key);
+            members.push(Vec::new());
+            n
+        });
+        classes.push(g);
+        members[g].push(i);
+    }
+    Ok(CombatClasses {
+        dtype: dt::COMBAT_TURN,
+        kinds,
+        classes,
+        members,
+        keys: Vec::new(),
+        obs_actions: Vec::new(),
+    })
+}
+fn small_action(v: &Value) -> Option<RunAction> {
+    let t = v
+        .get("target_index")
+        .and_then(Value::as_u64)
+        .map(u32::try_from)
+        .transpose()
+        .ok()?;
+    Some(match action_name(v) {
+        "play" => RunAction::PlayCard {
+            hand_idx: v.get("card_index")?.as_u64()? as usize,
+            target: t,
+        },
+        "drink_potion" | "potion" => RunAction::DrinkPotion {
+            potion_slot: v.get("slot")?.as_u64()? as usize,
+            target: t,
+        },
+        "end_turn" => RunAction::EndTurn,
+        _ => return None,
+    })
 }
 
 /// `merged_classes(cs, legal, view=(bv, d_bv, _))`: classify the true state's
@@ -926,6 +1239,87 @@ pub fn merged_classes(
     })
 }
 
+impl CombatView {
+    /// The compact expert needs only the first 32 state and 24 action values.
+    /// Reuse the grouped menu's original legal action order on ordinary turns.
+    pub fn compact_rollout(&self) -> Option<([f32; 32], Vec<([f32; 24], u16)>)> {
+        use sts2_core::Action;
+        use sts2_mcts::{
+            expert,
+            rollout_net::{self, ActionKey, StepCtx},
+        };
+        let menu = self.native_menu.as_ref()?;
+        let actions: Vec<Action> = menu
+            .iter()
+            .map(|a| {
+                Some(match a {
+                    RunAction::PlayCard { hand_idx, target } => Action::PlayCard {
+                        hand_index: u8::try_from(*hand_idx).ok()?,
+                        target: target.map(|v| v as u8),
+                    },
+                    RunAction::DrinkPotion {
+                        potion_slot,
+                        target,
+                    } => Action::DrinkPotion {
+                        potion_slot: u8::try_from(*potion_slot).ok()?,
+                        target: target.map(|v| v as u8),
+                    },
+                    RunAction::EndTurn => Action::EndTurn,
+                    _ => return None,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let ctx = StepCtx::new(&self.bv, &actions);
+        let mut state: [f32; 32] = ctx.state[..32].try_into().unwrap();
+        rollout_net::set_live_max_energy(&mut state, &self.bv);
+        let priorities =
+            expert::heuristic_priorities(&self.bv, &actions, expert::END_TURN_PRIORITY);
+        let rows = actions
+            .iter()
+            .zip(priorities)
+            .map(|(a, priority)| {
+                let (k, x) = rollout_net::action_features(&self.bv, &ctx, a, priority);
+                let (prefix, name, suffix) = match k {
+                    ActionKey::Card { id, upgraded } => (
+                        "card:",
+                        id.to_python_name(),
+                        if upgraded { "+" } else { "" },
+                    ),
+                    ActionKey::Potion(id) => ("potion:", id.python_name(), ""),
+                    ActionKey::EndTurn => ("", "end_turn", ""),
+                    ActionKey::Choice => ("", "choice", ""),
+                    ActionKey::Other => ("", "other", ""),
+                };
+                let hash = prefix
+                    .bytes()
+                    .chain(name.bytes())
+                    .chain(suffix.bytes())
+                    .fold(2166136261u32, |value, b| {
+                        (value ^ u32::from(b)).wrapping_mul(16777619)
+                    });
+                (x[..24].try_into().unwrap(), (hash % 2047) as u16 + 4353)
+            })
+            .collect();
+        Some((state, rows))
+    }
+    pub fn compact_hand_len(&self) -> usize {
+        self.projected_piles.as_ref().map_or(0, |p| p.hand.len())
+    }
+    pub fn compact_card(&self, i: usize) -> Option<&snapshot::native_piles::CardNumbers> {
+        Some(&self.projected_piles.as_ref()?.hand.get(i)?.face.small)
+    }
+    pub fn deferred_hand(&self) -> Option<Vec<&Value>> {
+        self.deferred.then(|| {
+            self.projected_piles
+                .as_ref()
+                .expect("deferred hand")
+                .hand
+                .iter()
+                .map(|h| &h.face.prototype)
+                .collect()
+        })
+    }
+}
 /// Whether a stored decision is a combat or an out-of-combat one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionKind {
@@ -949,6 +1343,13 @@ impl DecisionKind {
 /// A combat decision's view: what `tokens.encode_combat` reads.
 #[derive(Clone, Debug)]
 pub struct CombatView {
+    pub(crate) deferred: bool,
+    pub(crate) native_menu: Option<Vec<RunAction>>,
+    pub cached_preview: Option<(
+        Vec<std::collections::BTreeMap<usize, i32>>,
+        Vec<Option<i32>>,
+    )>,
+    pub(crate) projected_piles: Option<snapshot::native_piles::Piles>,
     /// `cs.belief_view(0)`: the honest state the policy may read.
     pub bv: CombatState,
     /// `state_to_dict(bv)`.
@@ -1018,6 +1419,29 @@ pub struct Decision {
 }
 
 impl Decision {
+    pub fn action_count(&self) -> usize {
+        self.combat
+            .as_ref()
+            .and_then(|c| c.native_menu.as_ref())
+            .map_or(self.obs_actions.len(), Vec::len)
+    }
+    pub fn action_fields(&self, i: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
+        if let Some(menu) = self.combat.as_ref().and_then(|c| c.native_menu.as_ref()) {
+            return match menu[i] {
+                RunAction::PlayCard { hand_idx, target } => {
+                    (Some(hand_idx), target.map(|v| v as usize), None)
+                }
+                RunAction::DrinkPotion {
+                    potion_slot,
+                    target,
+                } => (None, target.map(|v| v as usize), Some(potion_slot)),
+                _ => (None, None, None),
+            };
+        }
+        let a = &self.obs_actions[i];
+        let val = |k: &str| a.get(k).and_then(Value::as_u64).map(|j| j as usize);
+        (val("card_index"), val("target_index"), val("slot"))
+    }
     /// A decision as plain data: its type, its merged classes (each with the
     /// run-action dict of every member, the representative first) and the
     /// selection it is part of.
@@ -1227,6 +1651,10 @@ struct Fight {
 /// do here?" on a clone.
 #[derive(Clone, Debug)]
 pub struct Driver {
+    compact_policy: bool,
+    native_piles: bool,
+    defer_observation: bool,
+    defer_previews: bool,
     seed: i64,
     steps: u64,
     max_steps: u64,
@@ -1243,6 +1671,10 @@ impl Driver {
     pub fn new(seed: i64) -> Self {
         ensure_engine_installed();
         Self {
+            compact_policy: false,
+            native_piles: false,
+            defer_observation: false,
+            defer_previews: false,
             seed,
             steps: 0,
             max_steps: MAX_RUN_STEPS,
@@ -1479,13 +1911,18 @@ impl Driver {
             rm.open_fake_merchant_if_bound();
             phase = phase_str(rm.phase());
         }
+        if self.native_piles && rm.phase() == Phase::Combat {
+            if let Some(menu) = simple_combat_menu(rm) {
+                return self.combat(rm, Some(menu));
+            }
+        }
         let actions = available(rm);
         if actions.is_empty() {
             return Ok(self.finish(rm, "no_actions"));
         }
         let actions = mask_rejectable(rm, phase, actions);
         if is_combat(&actions) {
-            return self.combat(rm);
+            return self.combat(rm, None);
         }
         if self.fight.is_some() && rm.phase() != Phase::Combat {
             self.fight = None;
@@ -1513,7 +1950,7 @@ impl Driver {
             }));
         }
         let asc = obs_ascension(rm);
-        let obs = observe(rm, phase, surface, self.seed, asc);
+        let obs = observe_surface(rm, phase, surface, self.seed, asc, !self.native_piles);
         self.ooc(rm, phase, surface, actions, obs)
     }
 
@@ -1597,7 +2034,7 @@ impl Driver {
 
     /// `_combat`: one look at a fight position — a forced step, a stored
     /// decision, or a cap.
-    fn combat(&mut self, rm: &RunManager) -> R<Next> {
+    fn combat(&mut self, rm: &RunManager, menu: Option<Vec<RunAction>>) -> R<Next> {
         if self.steps >= self.max_steps {
             return Ok(Next::Terminal(self.cap(rm, "steps")));
         }
@@ -1605,17 +2042,55 @@ impl Driver {
             .combat
             .as_ref()
             .ok_or("the run offers combat actions but has no combat state")?;
-        let legal = match sts2_wire::emit::legal_actions(cs) {
-            Value::Array(a) => a,
-            _ => Vec::new(),
+        let legal = if menu.is_some() {
+            Vec::new()
+        } else {
+            match sts2_wire::emit::legal_actions(cs) {
+                Value::Array(a) => a,
+                _ => Vec::new(),
+            }
         };
-        if legal.is_empty() {
+        let number = menu.as_ref().map_or(legal.len(), Vec::len);
+        let raw = |i: usize| {
+            menu.as_ref()
+                .map_or_else(|| legal[i].clone(), |m| bridge_plain(m[i]))
+        };
+        if number == 0 {
             return Err("the run offers combat actions but the fight has none".to_owned());
         }
         self.track_fight(rm);
-        let bv = snapshot::belief_view(cs);
-        let d_bv = snapshot::state_dict(&bv)?;
-        let rnd = round_of(&d_bv);
+        // A forced action on a round already observed contributes no policy row or history.
+        // Only the compact policy runner can skip constructing that unused observation.
+        let round = i64::from(cs.round);
+        if self.compact_policy
+            && number == 1
+            && round <= ct::MAX_FIGHT_TURNS
+            && self
+                .fight
+                .as_ref()
+                .is_some_and(|f| f.round == round && f.ilog.last_round == Some(round))
+        {
+            return Ok(Next::Forced(Forced {
+                action: combat_to_rm(&raw(0))?,
+                kind: ApplyKind::Combat,
+            }));
+        }
+        let mut bv = snapshot::belief_view(cs);
+        let native_piles = self.native_piles && bv.allies.is_empty() && bv.pending_choice.is_none();
+        let d_bv = if native_piles && self.defer_observation {
+            Value::Null
+        } else if native_piles {
+            sts2_wire::emit::combat::policy_without_piles(&bv).map_err(|e| e.to_string())?
+        } else if self.compact_policy {
+            sts2_wire::emit::combat::policy_observation(&bv).map_err(|e| e.to_string())?
+        } else {
+            snapshot::state_dict(&bv)?
+        };
+        let rnd = if native_piles {
+            i64::from(bv.round)
+        } else {
+            round_of(&d_bv)
+        };
         self.roll_fight(rm, rnd).round = rnd;
         if rnd > ct::MAX_FIGHT_TURNS {
             return Ok(Next::Terminal(self.cap(rm, "turns")));
@@ -1627,19 +2102,64 @@ impl Driver {
             }))
         };
         let f = self.fight.as_mut().ok_or("no fight")?;
-        if legal.len() == 1 && f.ilog.last_round == Some(rnd) {
-            return forced(&legal[0]);
+        if number == 1 && f.ilog.last_round == Some(rnd) {
+            return forced(&raw(0));
         }
         let room = f.room;
-        let snap = f.ilog.observe(snapshot_of(&bv, &d_bv, room));
-        if legal.len() == 1 {
-            return forced(&legal[0]);
+        if native_piles && number == 1 {
+            record_plain_history(&mut f.ilog, &bv, &d_bv, rnd)?;
+            return forced(&raw(0));
         }
-        let cc = merged_classes(cs, &legal, &bv, &d_bv)?;
+        let deferred = native_piles && self.defer_observation;
+        let projected_piles = if native_piles {
+            Some(snapshot::native_piles::project(&bv, !deferred)?)
+        } else {
+            None
+        };
+        let cached_preview = if native_piles && !(deferred && self.defer_previews) {
+            Some(sts2_wire::emit::combat::policy_hand_previews_mut(&mut bv))
+        } else {
+            None
+        };
+        let snap = if deferred {
+            if f.ilog.last_round != Some(rnd) {
+                record_plain_history(&mut f.ilog, &bv, &d_bv, rnd)?;
+            }
+            Value::Null
+        } else {
+            let v = if let Some((dmg, blk)) = &cached_preview {
+                let corpse = snapshot::with_corpse_intents(&bv, &d_bv);
+                snapshot::snapshot_from_parts_piles(
+                    corpse.as_ref().unwrap_or(&d_bv),
+                    dmg,
+                    blk,
+                    None,
+                    room,
+                    projected_piles.as_ref(),
+                )
+            } else {
+                snapshot_of(&bv, &d_bv, room)
+            };
+            f.ilog.observe(v)
+        };
+        if number == 1 {
+            return forced(&raw(0));
+        }
+        let cc = if let Some(projected) = &projected_piles {
+            if let Some(m) = &menu {
+                menu_classes(m, projected, &bv)?
+            } else if deferred {
+                numerical_classes(&legal, projected, &bv)?
+            } else {
+                turn_classes(&legal, projected, &d_bv, &bv)?
+            }
+        } else {
+            merged_classes(cs, &legal, &bv, &d_bv)?
+        };
         if cc.members.len() == 1 {
-            return forced(&legal[cc.members[0][0]]);
+            return forced(&raw(cc.members[0][0]));
         }
-        check_caps(legal.len(), cc.members.len(), cc.dtype)?;
+        check_caps(number, cc.members.len(), cc.dtype)?;
         let (seq, fight_rows) = {
             let f = self.fight.as_ref().ok_or("no fight")?;
             (f.seq, f.rows)
@@ -1655,13 +2175,19 @@ impl Driver {
         } else {
             Selection::default()
         };
+        let (actions, observed) = if let Some(menu) = menu.as_ref().filter(|_| !deferred) {
+            let rows: Vec<_> = menu.iter().copied().map(bridge_plain).collect();
+            (rows.clone(), rows)
+        } else {
+            (legal, cc.obs_actions)
+        };
         let d = Decision {
             row: self.rows,
             kind: DecisionKind::Combat,
             dtype: cc.dtype,
             kinds: cc.kinds,
-            actions: legal,
-            obs_actions: cc.obs_actions,
+            actions,
+            obs_actions: observed,
             classes: cc.classes,
             members: cc.members,
             keys: cc.keys,
@@ -1670,6 +2196,10 @@ impl Driver {
             act: rm.run_state.act_index,
             floor: rm.run_state.total_floor,
             combat: Some(CombatView {
+                projected_piles,
+                deferred,
+                cached_preview,
+                native_menu: menu,
                 encounter_id: emit_rm::combat_encounter_id(rm),
                 bv,
                 d_bv,
@@ -1781,7 +2311,8 @@ impl Driver {
 struct Pending {
     combat: bool,
     actions: Vec<Value>,
-    members: Vec<Vec<usize>>,
+    representatives: Vec<usize>,
+    compact: Option<Vec<RunAction>>,
 }
 
 /// The decision driver over one run (`E2EEnv`): a [`Driver`] that owns its
@@ -1817,6 +2348,76 @@ impl E2eEnv {
             drv: Driver::new(seed),
             pending: None,
         }
+    }
+
+    /// Use the single-player Ironclad inference view, which omits replay-only fields.
+    #[must_use]
+    pub fn with_lazy_previews(mut self, enabled: bool) -> Self {
+        self.drv.defer_previews = enabled;
+        self
+    }
+    pub fn prepare_previews(&self, decision: &mut Decision) {
+        if let Some(cv) = decision
+            .combat
+            .as_mut()
+            .filter(|c| c.deferred && c.cached_preview.is_none())
+        {
+            cv.cached_preview = Some(sts2_wire::emit::combat::policy_hand_previews_mut(
+                &mut cv.bv,
+            ));
+        }
+    }
+    #[must_use]
+    pub fn with_deferred_observation(mut self, enabled: bool) -> Self {
+        self.drv.defer_observation = enabled;
+        self
+    }
+    pub fn hydrate(&self, decision: &mut Decision) -> R<()> {
+        self.prepare_previews(decision);
+        if let Some(cv) = decision.combat.as_mut().filter(|v| v.deferred) {
+            if let Some(menu) = &cv.native_menu {
+                let actions: Vec<_> = menu.iter().copied().map(bridge_plain).collect();
+                decision.actions = actions.clone();
+                decision.obs_actions = actions;
+            }
+            cv.d_bv =
+                sts2_wire::emit::combat::policy_without_piles(&cv.bv).map_err(|e| e.to_string())?;
+            let p = snapshot::native_pile_view(&cv.bv)?;
+            let (dmg, blk) = cv.cached_preview.as_ref().expect("deferred previews");
+            let corpse = snapshot::with_corpse_intents(&cv.bv, &cv.d_bv);
+            let mut snap = snapshot::snapshot_from_parts_piles(
+                corpse.as_ref().unwrap_or(&cv.d_bv),
+                dmg,
+                blk,
+                None,
+                cv.room,
+                Some(&p),
+            );
+            let hist = self
+                .drv
+                .fight
+                .as_ref()
+                .ok_or("missing fight for deferred observation")?
+                .ilog
+                .history(&snap);
+            if let Some(m) = snap.as_object_mut() {
+                m.insert("ehist".into(), hist);
+            }
+            cv.snap = snap;
+            cv.projected_piles = Some(p);
+            cv.deferred = false;
+        }
+        Ok(())
+    }
+    #[must_use]
+    pub fn with_native_piles(mut self, enabled: bool) -> Self {
+        self.drv.native_piles = enabled;
+        self
+    }
+    #[must_use]
+    pub fn with_compact_policy(mut self) -> Self {
+        self.drv.compact_policy = true;
+        self
     }
 
     /// The live run.
@@ -1907,7 +2508,7 @@ impl E2eEnv {
             .pending
             .as_ref()
             .expect("step() without a pending decision");
-        let ai = p.members[choice][0];
+        let ai = p.representatives[choice];
         self.step_action(ai)
     }
 
@@ -1921,6 +2522,14 @@ impl E2eEnv {
             .pending
             .take()
             .expect("step_action() without a pending decision");
+        if let Some(native) = p.compact {
+            let _result = self.rm.take_action(native[ai]);
+            self.drv.steps += 1;
+            if self.rm.is_over() || self.rm.phase() != Phase::Combat {
+                self.drv.fight = None;
+            }
+            return self.run_to_decision();
+        }
         assert!(ai < p.actions.len(), "action {ai} out of range");
         let applied = if p.combat {
             combat_to_rm(&p.actions[ai])
@@ -1948,10 +2557,26 @@ impl E2eEnv {
                     }
                 }
                 Next::Decision(d) => {
+                    let compact =
+                        if let Some(m) = d.combat.as_ref().and_then(|v| v.native_menu.as_ref()) {
+                            Some(m.clone())
+                        } else if d.combat.as_ref().is_some_and(|v| v.deferred) {
+                            d.actions
+                                .iter()
+                                .map(small_action)
+                                .collect::<Option<Vec<_>>>()
+                        } else {
+                            None
+                        };
                     self.pending = Some(Pending {
                         combat: d.is_combat(),
-                        actions: d.actions.clone(),
-                        members: d.members.clone(),
+                        actions: if compact.is_some() {
+                            Vec::new()
+                        } else {
+                            d.actions.clone()
+                        },
+                        compact,
+                        representatives: d.members.iter().map(|m| m[0]).collect(),
                     });
                     return Step::Decision(d);
                 }

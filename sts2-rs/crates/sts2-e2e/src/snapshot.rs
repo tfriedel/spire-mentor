@@ -525,27 +525,51 @@ pub fn snapshot_from_parts(
     choice_v: Option<&Value>,
     room: &str,
 ) -> Value {
+    snapshot_from_parts_piles(d, dmg, blk, choice_v, room, None)
+}
+pub(crate) mod native_piles;
+pub(crate) fn history_view(d: &Value, round: i64) -> Value {
+    let enemies: Vec<_> = list_or_empty(d, "encounter").iter().map(enemy).collect();
+    json!({"round":round,"enemies":enemies})
+}
+pub(crate) fn native_pile_view(state: &CombatState) -> Result<native_piles::Piles, String> {
+    native_piles::project(state, true)
+}
+pub(crate) fn snapshot_from_parts_piles(
+    d: &Value,
+    dmg: &[std::collections::BTreeMap<usize, i32>],
+    blk: &[Option<i32>],
+    choice_v: Option<&Value>,
+    room: &str,
+    native: Option<&native_piles::Piles>,
+) -> Value {
     assert!(ROOMS.contains(&room), "room {room:?} not in {ROOMS:?}");
-    let p = get_null(d, "player");
+    let p = get(d, "player").unwrap_or(&Value::Null);
     let mut player = Map::new();
     for k in PLAYER_KEYS {
-        if let Some(v) = get(&p, k) {
+        if let Some(v) = get(p, k) {
             player.insert(k.to_owned(), v.clone());
         }
     }
     player.entry("stars").or_insert(json!(0));
     player.entry("potion_slots").or_insert(json!(0));
-    let deck = get_null(d, "deck");
-    let mut hand = Vec::new();
-    for (i, c) in list_or_empty(&deck, "hand").iter().enumerate() {
-        let mut hc = card(c);
+    let deck = get(d, "deck").unwrap_or(&Value::Null);
+    let mut hand: Vec<Value> = match native {
+        Some(piles) => piles
+            .hand
+            .iter()
+            .map(|h| h.face.prototype.clone())
+            .collect(),
+        None => list_or_empty(deck, "hand").iter().map(card).collect(),
+    };
+    for (i, hc) in hand.iter_mut().enumerate() {
         let mut dm = Map::new();
         if let Some(pv) = dmg.get(i) {
             for (k, v) in pv {
                 dm.insert(k.to_string(), json!(v));
             }
         }
-        if let Value::Object(m) = &mut hc {
+        if let Value::Object(m) = hc {
             m.insert("dmg".to_owned(), Value::Object(dm));
             m.insert(
                 "blk".to_owned(),
@@ -555,10 +579,13 @@ pub fn snapshot_from_parts(
                     .map_or(Value::Null, |b| json!(b)),
             );
         }
-        hand.push(hc);
     }
-    let mut piles = piles(&deck, card);
-    let potions: Vec<Value> = list_or_empty(&p, "potions")
+    let mut piles = if native.is_some() {
+        Map::new()
+    } else {
+        piles(deck, card)
+    };
+    let potions: Vec<Value> = list_or_empty(p, "potions")
         .iter()
         .filter(|x| truthy(x))
         .map(|x| match x {
@@ -566,25 +593,35 @@ pub fn snapshot_from_parts(
             other => Value::String(pyjson::dumps(other)),
         })
         .collect();
-    json!({
-        "player": player,
-        "powers": list_or_empty(&p, "powers").iter().map(power).collect::<Vec<_>>(),
-        "relics": list_or_empty(&p, "relics").iter().map(relic).collect::<Vec<_>>(),
-        "potions": potions,
-        "hand": hand,
-        "draw_unknown": piles.remove("draw_unknown"),
-        "draw_top": piles.remove("draw_top"),
-        "draw_bottom": piles.remove("draw_bottom"),
-        "discard": piles.remove("discard"),
-        "exhaust": piles.remove("exhaust"),
-        "play": piles.remove("play"),
-        "enemies": list_or_empty(d, "encounter").iter().map(enemy).collect::<Vec<_>>(),
-        "round": get(d, "round").and_then(as_int).unwrap_or(0),
-        "is_elite": get(d, "is_elite").is_some_and(truthy),
-        "room": room,
-        "is_boss": room == "boss",
-        "choice": choice(choice_v),
-    })
+    let mut observation = Map::new();
+    observation.insert("player".into(), Value::Object(player));
+    observation.insert(
+        "powers".into(),
+        Value::Array(list_or_empty(p, "powers").iter().map(power).collect()),
+    );
+    observation.insert(
+        "relics".into(),
+        Value::Array(list_or_empty(p, "relics").iter().map(relic).collect()),
+    );
+    observation.insert("potions".into(), Value::Array(potions));
+    observation.insert("hand".into(), Value::Array(hand));
+    observation.append(&mut piles);
+    observation.insert(
+        "enemies".into(),
+        Value::Array(list_or_empty(d, "encounter").iter().map(enemy).collect()),
+    );
+    observation.insert(
+        "round".into(),
+        get(d, "round").and_then(as_int).unwrap_or(0).into(),
+    );
+    observation.insert(
+        "is_elite".into(),
+        get(d, "is_elite").is_some_and(truthy).into(),
+    );
+    observation.insert("room".into(), room.into());
+    observation.insert("is_boss".into(), (room == "boss").into());
+    observation.insert("choice".into(), choice(choice_v));
+    Value::Object(observation)
 }
 
 /// `live_snapshot(snap, bv, d_bv)`: a copy of `snap` with the live keys

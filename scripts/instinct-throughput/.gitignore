@@ -1,0 +1,10 @@
+*.dll
+*.exp
+*.lib
+*.pdb
+*.obj
+*.e2ew
+*.bin
+.venv/
+runs/
+__pycache__/

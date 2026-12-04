@@ -135,6 +135,7 @@ struct Static {
 /// current `(act, total_floor)`. One per run.
 #[derive(Clone, Debug, Default)]
 pub struct TokCache {
+    combat_summary: Option<std::sync::Arc<CombatSummary>>,
     /// Shared, so a host can snapshot a cache per position for the price of
     /// a reference count (the workbench keeps one per node).
     stat: Option<std::sync::Arc<Static>>,
@@ -193,6 +194,7 @@ fn pos(i: i64) -> i16 {
 fn vid(reg: Reg, name: Option<&Value>) -> i16 {
     let id = match name {
         None | Some(Value::Null) => vocab::NONE_ID,
+        Some(Value::String(s)) => vocab::load().id(reg, Some(s)),
         Some(v) => vocab::load().id(reg, Some(&py_str(v))),
     };
     i16::try_from(id).unwrap_or(i16::MAX)
@@ -244,7 +246,105 @@ fn absent_cat() -> [i16; N_CAT] {
     row
 }
 
+// Sparse layout shared by the CPU worker and the GPU input reader.
+const BLOCK: usize = 16;
+const BLOCKS: usize = N_CONT.div_ceil(BLOCK);
+
+#[derive(Default)]
+struct SparseNumbers {
+    // Zero means the block has never been written. Positive entries index blocks + 1.
+    rows: Vec<[usize; BLOCKS]>,
+    blocks: Vec<[u16; BLOCK]>,
+}
+
+impl SparseNumbers {
+    fn set(&mut self, row: usize, column: usize, value: f32) {
+        let bits = to_f16(value);
+        let slot = &mut self.rows[row][column / BLOCK];
+        if *slot == 0 {
+            if bits == 0 {
+                return;
+            }
+            self.blocks.push([0; BLOCK]);
+            *slot = self.blocks.len();
+        }
+        self.blocks[*slot - 1][column % BLOCK] = bits;
+    }
+
+    fn write_rows(&self, packet: &mut SparsePacket) {
+        for row in &self.rows {
+            packet.begin_row();
+            for (group, slot) in row.iter().copied().enumerate() {
+                if slot != 0 {
+                    packet.block(group, &self.blocks[slot - 1]);
+                }
+            }
+            packet.end_row();
+        }
+    }
+}
+
+struct SparsePacket {
+    bytes: Vec<u8>,
+    row: usize,
+    offset: u32,
+    mask: u16,
+}
+
+impl SparsePacket {
+    fn new(n: usize) -> Self {
+        Self {
+            bytes: vec![0; n * 6],
+            row: 0,
+            offset: 0,
+            mask: 0,
+        }
+    }
+    fn begin_row(&mut self) {
+        self.offset = u32::try_from(self.bytes.len()).expect("numeric packet too large");
+        self.mask = 0;
+    }
+    fn block(&mut self, group: usize, words: &[u16; BLOCK]) {
+        if words.iter().copied().fold(0, |a, b| a | b) == 0 {
+            return;
+        }
+        self.mask |= 1 << group;
+        let mut packed = [0_u8; BLOCK * 2];
+        for (bytes, value) in packed.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        self.bytes.extend_from_slice(&packed);
+    }
+    fn end_row(&mut self) {
+        let i = self.row * 6;
+        self.bytes[i..i + 4].copy_from_slice(&self.offset.to_le_bytes());
+        self.bytes[i + 4..i + 6].copy_from_slice(&self.mask.to_le_bytes());
+        self.row += 1;
+    }
+
+    fn write_combat_token(&mut self, left: &[f32], right: &[f32]) {
+        self.begin_row();
+        for group in 0..BLOCKS {
+            let begin = group * BLOCK;
+            let end = (begin + BLOCK).min(N_CONT);
+            let l = &left[begin.min(left.len())..end.min(left.len())];
+            let r = &right[begin.saturating_sub(left.len())..end.saturating_sub(left.len())];
+            // Inspect float bits so -0, NaN and small half values keep their dense semantics.
+            if l.iter().chain(r).all(|x| x.to_bits() == 0) {
+                continue;
+            }
+            let mut words = [0; BLOCK];
+            for (dst, &v) in words.iter_mut().zip(l.iter().chain(r)) {
+                *dst = to_f16(v);
+            }
+            self.block(group, &words);
+        }
+        self.end_row();
+    }
+}
+
 struct Buf {
+    sparse: Option<SparseNumbers>,
     absent: [i16; N_CAT],
     cat: Vec<i16>,
     cont: Vec<f32>,
@@ -258,6 +358,7 @@ struct Buf {
 impl Buf {
     fn new(cap: usize) -> Self {
         Self {
+            sparse: None,
             absent: absent_cat(),
             cat: Vec::with_capacity(cap * N_CAT),
             cont: Vec::with_capacity(cap * N_CONT),
@@ -276,7 +377,11 @@ impl Buf {
     fn new_tok(&mut self, section: u8, flags: u8) -> usize {
         let t = self.sec.len();
         self.cat.extend_from_slice(&self.absent);
-        self.cont.extend(std::iter::repeat_n(0.0f32, N_CONT));
+        if let Some(sparse) = self.sparse.as_mut() {
+            sparse.rows.push([0; BLOCKS]);
+        } else {
+            self.cont.extend(std::iter::repeat_n(0.0f32, N_CONT));
+        }
         self.sec.push(section);
         self.flags.push(flags);
         t
@@ -289,7 +394,11 @@ impl Buf {
     fn f(&mut self, t: usize, col: usize, x: f64) {
         #[allow(clippy::cast_possible_truncation)]
         {
-            self.cont[t * N_CONT + col] = x as f32;
+            if let Some(sparse) = self.sparse.as_mut() {
+                sparse.set(t, col, x as f32);
+            } else {
+                self.cont[t * N_CONT + col] = x as f32;
+            }
         }
     }
 }
@@ -298,6 +407,7 @@ impl Buf {
 
 /// `_Run`: `honest_obs(run_obs)` first, else the run manager.
 struct Run<'a> {
+    combat_summary: Option<std::sync::Arc<CombatSummary>>,
     rm: &'a RunManager,
     obs: Option<&'a Value>,
     deck: Vec<(String, bool)>,
@@ -312,7 +422,89 @@ fn strings(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// Only the policy's combat row uses this summary. Inventory reads on other
+// surfaces still take their full authoritative input, including deck selection overlays.
+#[derive(Clone, Debug)]
+struct CombatSummary {
+    version: sts2_core::GameVersion,
+    cards: Vec<(sts2_core::cards::CardId, bool, bool)>,
+    relics: Vec<sts2_core::RelicId>,
+    deck_members: Members,
+    relic_members: Members,
+    upgraded: i64,
+    enchanted: i64,
+}
+impl CombatSummary {
+    fn matches(&self, rm: &RunManager) -> bool {
+        let rs = &rm.run_state;
+        self.version == crate::build::current()
+            && self.relics == rs.relics
+            && self.cards.len() == rs.master_deck.len()
+            && self
+                .cards
+                .iter()
+                .zip(&rs.master_deck)
+                .all(|(&saved, card)| {
+                    saved
+                        == (
+                            card.card_id,
+                            card.upgraded,
+                            card.enchantments.first().is_some(),
+                        )
+                })
+    }
+    fn from_run(rm: &RunManager) -> Self {
+        let rs = &rm.run_state;
+        let mut deck_members = Members::default();
+        let mut relic_members = Members::default();
+        let mut cards = Vec::with_capacity(rs.master_deck.len());
+        let (mut upgraded, mut enchanted) = (0, 0);
+        for c in &rs.master_deck {
+            let has_enchantment = c.enchantments.first().is_some();
+            cards.push((c.card_id, c.upgraded, has_enchantment));
+            let name = format!("{:?}", c.card_id);
+            deck_members.add(vocab::load().id(Reg::Card, Some(&name)), 1.0);
+            upgraded += i64::from(c.upgraded);
+            enchanted += i64::from(has_enchantment);
+        }
+        for name in emit_rm::relics(rm) {
+            relic_members.add(vocab::load().id(Reg::Relic, Some(&name)), 1.0);
+        }
+        Self {
+            version: crate::build::current(),
+            cards,
+            relics: rs.relics.clone(),
+            deck_members,
+            relic_members,
+            upgraded,
+            enchanted,
+        }
+    }
+}
 impl<'a> Run<'a> {
+    fn for_combat(rm: &'a RunManager, cache: &mut TokCache) -> Self {
+        // A thief can hide an individual deck card. Keep the normal emitter in this case.
+        if rm
+            .combat
+            .as_ref()
+            .is_none_or(|c| c.swipe_stolen.iter().any(|s| !s.reclaimed))
+        {
+            return Self::new(rm, None);
+        }
+        if cache.combat_summary.as_ref().is_none_or(|s| !s.matches(rm)) {
+            cache.combat_summary = Some(std::sync::Arc::new(CombatSummary::from_run(rm)));
+        }
+        Self {
+            rm,
+            obs: None,
+            combat_summary: cache.combat_summary.clone(),
+            deck: Vec::new(),
+            ench: Vec::new(),
+            relics: Vec::new(),
+            potions: Vec::new(),
+        }
+    }
+
     fn new(rm: &'a RunManager, obs: Option<&'a Value>) -> Self {
         let obs = obs.filter(|o| truthy(o));
         let og = |k: &str| obs.and_then(|o| get(o, k));
@@ -348,6 +540,7 @@ impl<'a> Run<'a> {
         Self {
             rm,
             obs,
+            combat_summary: None,
             deck,
             ench,
             relics,
@@ -557,18 +750,28 @@ fn runctx(
         const { xf("R_GOLD") },
         f64::from(emit_rm::gold(run.rm)) / 300.0,
     );
-    buf.f(t, const { xf("R_DECK") }, run.deck.len() as f64 / 40.0);
-    buf.f(
-        t,
-        const { xf("R_DECK_UPG") },
-        run.deck.iter().filter(|(_, u)| *u).count() as f64 / 20.0,
-    );
-    buf.f(t, const { xf("R_RELICS") }, run.relics.len() as f64 / 20.0);
-    buf.f(
-        t,
-        const { xf("R_POTIONS") },
-        run.potions.iter().filter(|p| !p.is_empty()).count() as f64 / 5.0,
-    );
+    let (deck_len, upgraded, relic_len, potion_count) = if let Some(s) = &run.combat_summary {
+        let pots = run
+            .rm
+            .combat
+            .as_ref()
+            .expect("active combat")
+            .player
+            .potions
+            .len();
+        (s.cards.len(), s.upgraded as usize, s.relics.len(), pots)
+    } else {
+        (
+            run.deck.len(),
+            run.deck.iter().filter(|(_, u)| *u).count(),
+            run.relics.len(),
+            run.potions.iter().filter(|p| !p.is_empty()).count(),
+        )
+    };
+    buf.f(t, const { xf("R_DECK") }, deck_len as f64 / 40.0);
+    buf.f(t, const { xf("R_DECK_UPG") }, upgraded as f64 / 20.0);
+    buf.f(t, const { xf("R_RELICS") }, relic_len as f64 / 20.0);
+    buf.f(t, const { xf("R_POTIONS") }, potion_count as f64 / 5.0);
     buf.f(
         t,
         const { xf("R_POT_SLOTS") },
@@ -601,7 +804,7 @@ fn runctx(
 }
 
 /// A summary's members: `(vid, count)` in first-seen order.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Members {
     v: Vec<(u16, f64)>,
 }
@@ -803,11 +1006,15 @@ fn head(
     run: &Run<'_>,
     cache: &mut TokCache,
     snap: Option<&Value>,
-    room: Option<&str>,
-    encounter: Option<&str>,
     player: Option<&Value>,
+    direct: bool,
 ) -> (Buf, std::sync::Arc<Static>) {
+    let room = d.combat.as_ref().map(|c| c.room);
+    let encounter = d.combat.as_ref().and_then(|c| c.encounter_id);
     let mut buf = Buf::new(if d.is_combat() { 8 } else { 64 });
+    if direct {
+        buf.sparse = Some(SparseNumbers::default());
+    }
     let st = static_of(cache, run).clone();
     runctx(
         &mut buf,
@@ -820,7 +1027,35 @@ fn head(
         encounter,
         run.char_id(cache.chars),
     );
-    if let Some(snap) = snap {
+    if let Some(p) = d.combat.as_ref().and_then(|c| c.projected_piles.as_ref()) {
+        for (g, kind) in ["SUM_DRAW", "SUM_DISCARD", "SUM_EXHAUST"]
+            .iter()
+            .enumerate()
+        {
+            let mut members = Members::default();
+            let mut upgraded = 0;
+            let mut enchanted = 0;
+            let order: &[usize] = if g == 0 {
+                &[0, 3, 4]
+            } else if g == 1 {
+                &[1]
+            } else {
+                &[2]
+            };
+            for &i in order {
+                for (card, n) in &p.groups[i] {
+                    members.add(card.id, *n as f64);
+                    if card.upgraded {
+                        upgraded += *n as i64;
+                    }
+                    if card.enchanted {
+                        enchanted += *n as i64;
+                    }
+                }
+            }
+            summary(&mut buf, kind, &members, upgraded, enchanted);
+        }
+    } else if let Some(snap) = snap {
         let (m, u, e) = pile_summary(
             list_or_empty(snap, "draw_unknown"),
             &[
@@ -838,33 +1073,44 @@ fn head(
             summary(&mut buf, s, &Members::default(), 0, 0);
         }
     }
-    // SUM_DECK
-    let mut m = Members::default();
-    let mut n_upg = 0;
-    for (cid, up) in &run.deck {
-        m.add(vocab::load().id(Reg::Card, Some(cid)), 1.0);
-        if *up {
-            n_upg += 1;
+    if let Some(s) = &run.combat_summary {
+        summary(
+            &mut buf,
+            "SUM_DECK",
+            &s.deck_members,
+            s.upgraded,
+            s.enchanted,
+        );
+        summary(&mut buf, "SUM_RELICS", &s.relic_members, 0, 0);
+    } else {
+        // SUM_DECK
+        let mut m = Members::default();
+        let mut n_upg = 0;
+        for (cid, up) in &run.deck {
+            m.add(vocab::load().id(Reg::Card, Some(cid)), 1.0);
+            if *up {
+                n_upg += 1;
+            }
         }
+        let n_ench = run
+            .ench
+            .iter()
+            .take(run.deck.len())
+            .filter(|e| truthy(e))
+            .count();
+        summary(
+            &mut buf,
+            "SUM_DECK",
+            &m,
+            n_upg,
+            i64::try_from(n_ench).unwrap_or(0),
+        );
+        let mut rel = Members::default();
+        for r in &run.relics {
+            rel.add(vocab::load().id(Reg::Relic, Some(r)), 1.0);
+        }
+        summary(&mut buf, "SUM_RELICS", &rel, 0, 0);
     }
-    let n_ench = run
-        .ench
-        .iter()
-        .take(run.deck.len())
-        .filter(|e| truthy(e))
-        .count();
-    summary(
-        &mut buf,
-        "SUM_DECK",
-        &m,
-        n_upg,
-        i64::try_from(n_ench).unwrap_or(0),
-    );
-    let mut rel = Members::default();
-    for r in &run.relics {
-        rel.add(vocab::load().id(Reg::Relic, Some(r)), 1.0);
-    }
-    summary(&mut buf, "SUM_RELICS", &rel, 0, 0);
     let act = f64::from(run.act());
     for (k, b) in st.bosses.iter().take(MAX_BOSS_TOKENS).enumerate() {
         let t = buf.new_tok(const { schema::sec("BOSS") }, 0);
@@ -1260,6 +1506,7 @@ fn encode_combat(
     rm: &RunManager,
     cache: &mut TokCache,
     rare: Option<&RareMap>,
+    packed: Option<&mut Vec<u8>>,
 ) -> Result<TokRow, String> {
     let cv = d
         .combat
@@ -1267,7 +1514,11 @@ fn encode_combat(
         .ok_or("combat decision without a combat view")?;
     let bv: &CombatState = &cv.bv;
     let acts = &d.obs_actions;
-    let run = Run::new(rm, None);
+    let run = if packed.is_some() {
+        Run::for_combat(rm, cache)
+    } else {
+        Run::new(rm, None)
+    };
     // The row carries the "chars" fill event: its live keys, and only here.
     let no_player = Value::Object(serde_json::Map::new());
     let player =
@@ -1275,17 +1526,9 @@ fn encode_combat(
     let live = player.map(|_| snapshot::live_snapshot(&cv.snap, bv, &cv.d_bv));
     let snap = live.as_ref().unwrap_or(&cv.snap);
     let picked = combat_picks(snap, acts);
-    let (hb, _fm) = head(
-        d,
-        &run,
-        cache,
-        Some(snap),
-        Some(cv.room),
-        cv.encounter_id,
-        player,
-    );
+    let (hb, _fm) = head(d, &run, cache, Some(snap), player, packed.is_some());
     let rl2 = Rl2::of(bv);
-    let mut tk = sctx::tokens(snap, acts, &rl2)?;
+    let mut tk = sctx::tokens_native(snap, acts, &rl2, cv.projected_piles.as_ref())?;
     if player.is_some() {
         chars_sctx(&mut tk, snap, acts, &class_reps(d), bv, &cv.d_bv);
     }
@@ -1325,10 +1568,7 @@ fn encode_combat(
         setc(&mut xcat, a0 + k, const { xc("X_KIND") }, i16::from(kind));
     }
     let ch = get(snap, "choice").filter(|c| !c.is_null());
-    let piles = get(&cv.d_bv, "deck")
-        .filter(|p| truthy(p))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let piles = get(&cv.d_bv, "deck").unwrap_or(&Value::Null);
     let enemies = list_or_empty(snap, "enemies");
     let mut pc_cards: Option<Vec<Value>> = None;
     for (k, &kind) in d.kinds.iter().enumerate() {
@@ -1370,7 +1610,7 @@ fn encode_combat(
                 &mut xcat,
                 a0 + k,
                 const { xc("X_ID_MOD") },
-                choice_ench(pcc, su, &piles),
+                choice_ench(pcc, su, piles),
             );
         }
     }
@@ -1472,13 +1712,30 @@ fn encode_combat(
         }
         cat.extend_from_slice(&xcat[ti * xw..(ti + 1) * xw]);
     }
-    let mut cont = Vec::with_capacity(n * N_CONT);
-    cont.extend(hb.cont.iter().map(|&x| to_f16(x)));
-    for ti in 0..t {
-        let r = &tk.cont[ti * SCTX_N_CONT..(ti + 1) * SCTX_N_CONT];
-        cont.extend(r.iter().map(|&x| to_f16(x)));
-        cont.extend(xcont[ti * fw..(ti + 1) * fw].iter().map(|&x| to_f16(x)));
-    }
+    let cont = if let Some(dst) = packed {
+        let mut packet = SparsePacket::new(n);
+        hb.sparse
+            .as_ref()
+            .expect("sparse head")
+            .write_rows(&mut packet);
+        for ti in 0..t {
+            packet.write_combat_token(
+                tk.cont[ti * SCTX_N_CONT..(ti + 1) * SCTX_N_CONT].as_ref(),
+                &xcont[ti * fw..(ti + 1) * fw],
+            );
+        }
+        *dst = packet.bytes;
+        Vec::new()
+    } else {
+        let mut cont = Vec::with_capacity(n * N_CONT);
+        cont.extend(hb.cont.iter().map(|&x| to_f16(x)));
+        for ti in 0..t {
+            let r = &tk.cont[ti * SCTX_N_CONT..(ti + 1) * SCTX_N_CONT];
+            cont.extend(r.iter().map(|&x| to_f16(x)));
+            cont.extend(xcont[ti * fw..(ti + 1) * fw].iter().map(|&x| to_f16(x)));
+        }
+        cont
+    };
     let mut sec = hb.sec.clone();
     sec.extend_from_slice(&tk.sec);
     let mut flags = hb.flags.clone();
@@ -1711,10 +1968,14 @@ fn route(mn: &MapNodes<'_>, boss_row: i64) -> BTreeMap<Coord, [f64; 8]> {
 /// `_map_body`: MAPNODE tokens (the reachable cone, nearest rows first, at
 /// most 40) and each move column's route summary.
 #[allow(clippy::cast_precision_loss)]
-fn map_body(buf: &mut Buf, fm: &Value, moves: &[Value]) -> BTreeMap<i64, [f64; 8]> {
-    let mn = map_nodes(fm);
+fn map_body(
+    buf: &mut Buf,
+    fm: &Value,
+    moves: &[Value],
+    mn: &MapNodes<'_>,
+) -> BTreeMap<i64, [f64; 8]> {
     let br = boss_row(fm);
-    let rt = route(&mn, br);
+    let rt = route(mn, br);
     let cur = get(fm, "current_coord").filter(|c| truthy(c));
     let mut cr = cur
         .and_then(|c| get(c, "row"))
@@ -1876,6 +2137,7 @@ struct OptCtx<'a, 'r> {
     copies: BTreeMap<String, i64>,
     route: BTreeMap<i64, [f64; 8]>,
     fm: &'a Value,
+    map: Option<MapNodes<'a>>,
 }
 
 /// `_option`: the token of option `i` (its class's representative).
@@ -2068,7 +2330,7 @@ fn option(buf: &mut Buf, cx: &OptCtx<'_, '_>, i: usize, a: &Value, kind: u8) {
         "MOVE" => {
             let t = buf.new_tok(const { schema::sec("OPT_MOVE") }, flags);
             let col = get(a, "col").and_then(py_int).unwrap_or(0);
-            let mn = map_nodes(cx.fm);
+            let mn = cx.map.as_ref().expect("move option has a map");
             let cr = cur_row(cx.fm);
             let typ = mn
                 .nodes
@@ -2206,13 +2468,18 @@ fn offer(buf: &mut Buf, d: &Decision, run: &Run<'_>) {
     }
 }
 
-fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<TokRow, String> {
+fn encode_ooc(
+    d: &Decision,
+    rm: &RunManager,
+    cache: &mut TokCache,
+    packed: Option<&mut Vec<u8>>,
+) -> Result<TokRow, String> {
     let ov = d
         .ooc
         .as_ref()
         .ok_or("ooc decision without a run observation")?;
     let run = Run::new(rm, Some(&ov.run_obs));
-    let (mut buf, fm) = head(d, &run, cache, None, None, None, None);
+    let (mut buf, fm) = head(d, &run, cache, None, None, packed.is_some());
     deck_tokens(&mut buf, &run);
     for r in &run.relics {
         let t = buf.new_tok(const { schema::sec("RELIC") }, 0);
@@ -2230,8 +2497,9 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
         }
     }
     offer(&mut buf, d, &run);
-    let route = if d.dtype == dt::MAP {
-        map_body(&mut buf, &fm.fm, &d.obs_actions)
+    let map = d.kinds.contains(&ak::MOVE).then(|| map_nodes(&fm.fm));
+    let route = if let Some(nodes) = &map {
+        map_body(&mut buf, &fm.fm, &d.obs_actions, nodes)
     } else {
         BTreeMap::new()
     };
@@ -2245,6 +2513,7 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
         copies,
         route,
         fm: &fm.fm,
+        map,
     };
     let reps: Vec<usize> = d.members.iter().map(|m| m[0]).collect();
     let mut cls_tok = Vec::with_capacity(reps.len());
@@ -2254,7 +2523,17 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
     }
     let u16_of = |x: usize| u16::try_from(x).unwrap_or(u16::MAX);
     Ok(TokRow {
-        cont: buf.cont.iter().map(|&x| to_f16(x)).collect(),
+        cont: if let Some(dst) = packed {
+            let mut packet = SparsePacket::new(buf.len());
+            buf.sparse
+                .as_ref()
+                .expect("sparse out-of-combat row")
+                .write_rows(&mut packet);
+            *dst = packet.bytes;
+            Vec::new()
+        } else {
+            buf.cont.iter().map(|&x| to_f16(x)).collect()
+        },
         cat: buf.cat,
         sec: buf.sec,
         tok_flags: buf.flags,
@@ -2278,7 +2557,16 @@ fn encode_ooc(d: &Decision, rm: &RunManager, cache: &mut TokCache) -> Result<Tok
 /// per-floor map read is the one the floor's first decision made.
 pub fn prime(d: &Decision, rm: &RunManager, cache: &mut TokCache) {
     let obs = d.ooc.as_ref().map(|ov| &ov.run_obs);
-    let run = Run::new(rm, obs);
+    // Priming reads only act, floor and map. Full inventory is encoded on demand.
+    let run = Run {
+        rm,
+        obs,
+        combat_summary: None,
+        deck: Vec::new(),
+        ench: Vec::new(),
+        relics: Vec::new(),
+        potions: Vec::new(),
+    };
     let _ = static_of(cache, &run);
 }
 
@@ -2315,6 +2603,26 @@ pub fn encode_for(
     let row = encode(d, rm, cache)?;
     dump_row(d, &row);
     Ok(row)
+}
+
+/// Encode a visible policy observation for the sparse CPU-to-GPU transport.
+/// The numeric columns are returned in `packed`; all other policy fields use the normal tokenizer.
+/// Use the dense entry point for a CPU audit or an explicitly requested row dump.
+pub fn encode_sparse_for(
+    net: &crate::net::E2eNet,
+    d: &Decision,
+    rm: &RunManager,
+    cache: &mut TokCache,
+    packed: &mut Vec<u8>,
+) -> Result<crate::net::PolicyRow, String> {
+    cache.set_chars(net.fills("chars"));
+    let _tables = crate::build::Scope::enter(net.build()?);
+    let row = if d.is_combat() {
+        encode_combat(d, rm, cache, None, Some(packed))?
+    } else {
+        encode_ooc(d, rm, cache, Some(packed))?
+    };
+    Ok(row.into())
 }
 
 thread_local! {
@@ -2430,13 +2738,13 @@ pub fn encode_with(
     check: bool,
 ) -> Result<TokRow, String> {
     let mut r = if d.is_combat() {
-        let r = encode_combat(d, rm, cache, rare)?;
+        let r = encode_combat(d, rm, cache, rare, None)?;
         if check {
             check_members_identical(&r, &d.members)?;
         }
         r
     } else {
-        encode_ooc(d, rm, cache)?
+        encode_ooc(d, rm, cache, None)?
     };
     if priv_ {
         privs(

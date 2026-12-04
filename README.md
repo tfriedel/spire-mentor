@@ -116,6 +116,8 @@ v0.114.0 and the 9.0B Ironclad-only net, each as a runnable `.e2ew` and a `.pt` 
 value head. They are release assets, not git files: `just fetch-weights`
 downloads them, and [weights/README.md](weights/README.md) describes them.
 
+To run independent Ironclad A10 games in parallel with the published Instinct weights on Windows and CUDA, see the [batched inference runner](scripts/instinct-throughput/README.md).
+
 ## The browser workbench
 
 ![The live regret coach flagging a move as it is made](docs/site/img/wb-regret-coach.webp)

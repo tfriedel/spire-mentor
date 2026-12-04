@@ -1,0 +1,13 @@
+diff --git a/examples/45_dual_gemm/threadblock/dual_epilogue.h b/examples/45_dual_gemm/threadblock/dual_epilogue.h
+index cd2288a..b2abd91 100644
+--- a/examples/45_dual_gemm/threadblock/dual_epilogue.h
++++ b/examples/45_dual_gemm/threadblock/dual_epilogue.h
+@@ -416,7 +416,7 @@ private:
+       // Call the output operators
+       output_frag_ptr[0][i] = output_op0(compute_frag_ptr[0][i], source_frag_ptr[0][i]);
+       output_frag_ptr[1][i] = output_op1(compute_frag_ptr[1][i], source_frag_ptr[1][i]);
+-      output_frag_ptr[2][i] = output_op2(output_frag_ptr[0][i], output_frag_ptr[1][i]);
++      output_frag_ptr[2][i] = output_op2(compute_frag_ptr[0][i], compute_frag_ptr[1][i]);
+     }
+   }
+ };

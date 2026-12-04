@@ -817,6 +817,10 @@ impl TrainEnv {
                 act: self.rm.run_state.act_index,
                 floor: self.rm.run_state.total_floor,
                 combat: Some(CombatView {
+                    projected_piles: None,
+                    deferred: false,
+                    cached_preview: None,
+                    native_menu: None,
                     encounter_id: emit_rm::combat_encounter_id(&self.rm),
                     bv,
                     d_bv,

@@ -476,6 +476,26 @@ pub fn damage_modifier_to_value(
 /// magnitude; `times` carries the multi-attack hit count.
 #[must_use]
 pub fn intent_to_value(intent: Intent, state: &CombatState, dealer: CreatureUid) -> Value {
+    plain_intent::<true>(intent, state, dealer)
+}
+/// The visible head intent used by a policy history entry.
+pub fn policy_head_intent(intent: Intent, state: &CombatState, dealer: CreatureUid) -> Value {
+    let mut value = plain_intent::<false>(intent, state, dealer);
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "kind" | "amount" | "times" | "effective_amount"
+            )
+        });
+    }
+    value
+}
+fn plain_intent<const DETAILS: bool>(
+    intent: Intent,
+    state: &CombatState,
+    dealer: CreatureUid,
+) -> Value {
     let Value::Object(mut d) = bare_intent_to_value(intent) else {
         unreachable!("bare_intent_to_value always emits an object");
     };
@@ -516,17 +536,19 @@ pub fn intent_to_value(intent: Intent, state: &CombatState, dealer: CreatureUid)
         // from the engine's own per-listener entry points (see
         // `hooks::damage_modifier_breakdown`) rather than a UI-side
         // re-derivation of the damage pipeline.
-        let mods = sts2_core::combat_loop::preview_damage_to_player_modifiers(
-            state,
-            sts2_core::hooks::CreatureRef::Enemy(dealer),
-            sts2_core::hooks::ValueProps::MOVE,
-        );
-        if !mods.is_empty() {
-            let rows: Vec<Value> = mods
-                .iter()
-                .map(|m| damage_modifier_to_value(state, m))
-                .collect();
-            d.insert("modifiers".to_owned(), Value::Array(rows));
+        if DETAILS {
+            let mods = sts2_core::combat_loop::preview_damage_to_player_modifiers(
+                state,
+                sts2_core::hooks::CreatureRef::Enemy(dealer),
+                sts2_core::hooks::ValueProps::MOVE,
+            );
+            if !mods.is_empty() {
+                let rows: Vec<Value> = mods
+                    .iter()
+                    .map(|m| damage_modifier_to_value(state, m))
+                    .collect();
+                d.insert("modifiers".to_owned(), Value::Array(rows));
+            }
         }
     }
     Value::Object(d)
@@ -884,67 +906,94 @@ fn orbs_to_value(belt: &sts2_core::OrbSlots, focus: i32, lightning_bonus: i32) -
 /// `state.powers` (i.e. the state failed its own `assert_invariants`
 /// before we got here). The `PyO3` host raises this as `ValueError`.
 pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
-    let mut d = obj();
-    set(&mut d, "wire_version", WIRE_VERSION);
-    // The engine signals combat termination via `is_over`/`player_won`
-    // (the authoritative flags MCTS reads — lethal_detector.rs:214,
-    // value_net.rs:1398), NOT by transitioning `phase` to
-    // `CombatPhase::Resolved`, which is never assigned in the combat loop.
-    // So a player death during the enemy phase (or a victory) leaves
-    // `phase` stuck at `EnemyTurnExec`/`PlayerPlayPhase`, and emitting the
-    // raw phase here would report "EnemyPhase" forever — wire/PyO3 callers
-    // (incl. the C#/Rust parity harness) could never observe combat-over
-    // (sts2-rs-8ukqd: 40/100 parity-fuzz trials diverged on `combat_terminal`
-    // for exactly this — C# enters Defeat/Victory while Rust reported
-    // "EnemyPhase"). Report the resolved phase off the authoritative flags.
-    let phase_str = if state.is_over {
-        if state.player_won {
-            "Victory"
-        } else {
-            "Defeat"
-        }
+    combat_value::<false, false>(state)
+}
+
+/// Only for single-player policy encoding. Replay, save and debug callers use the full wire.
+/// # Errors
+/// Returns the wire emitter's error for an invalid observed entity.
+pub fn policy_observation(state: &CombatState) -> Result<Value, EmitError> {
+    if state.allies.is_empty() {
+        combat_value::<true, false>(state)
     } else {
-        combat_phase_to_str(state.phase)
-    };
-    set(&mut d, "phase", phase_str);
-    set(&mut d, "round", i32::from(state.round));
-    set(&mut d, "side", side_to_str(state.side));
-    set(&mut d, "is_elite", state.is_elite);
-    // Only off their defaults, so a fight's wire without them is unchanged.
-    if state.act_index != 1 {
-        set(&mut d, "act_index", state.act_index);
+        combat_state_to_value(state)
     }
-    if state.is_boss {
-        set(&mut d, "is_boss", true);
-    }
-    if state.total_floor != 0 {
-        set(&mut d, "total_floor", i32::from(state.total_floor));
-    }
-    if let Some(f) = state.player.fool.as_deref() {
-        set(&mut d, "fool_state", crate::fool_state::encode(state, f));
-    }
-    // Wire schema uses `turn`, which mirrors `round` in this Rust port
-    // (Python sim splits them; the wire field name predates the merge).
-    set(&mut d, "turn", i32::from(state.round));
-    set(&mut d, "combat_id", 0_i64);
-    // Declare the intent dialect. We emit the engine's own pre-modifier
-    // amounts; the C#/adapter producers emit UI-effective ones and are
-    // inverted on ingest. Saying so explicitly is what keeps a
-    // `state_to_dict` → `state_from_dict` round-trip from subtracting
-    // Strength/Vulnerable that were never added. See
-    // `ParsedState::intent_amounts`.
-    set(&mut d, "intent_amounts", "base");
+}
 
-    // Per-stream RNG cursor (counter = number of public `next_*` reads so
-    // far on that stream). Mirrors C# `RunRngSet.ToSerializable().Counters`
-    // (each `Rng.Counter`), keyed by the `RunRngType` snake_case names so
-    // the two dumps line up field-for-field. This is a *diagnostic*: in a
-    // real-vs-real replay (parity_fuzz / full-run) a counter mismatch is
-    // the exact stream + read-count where the engines desynced — which the
-    // value-only field diff cannot show when the desync is masked by a
-    // constant (e.g. a fixed-HP monster). Cheap to emit, no behavior change.
-    d.insert("rng_counters".to_owned(), run_rng_counters(state));
+pub fn policy_without_piles(state: &CombatState) -> Result<Value, EmitError> {
+    combat_value::<true, true>(state)
+}
 
+fn combat_value<const POLICY: bool, const NATIVE_PILES: bool>(
+    state: &CombatState,
+) -> Result<Value, EmitError> {
+    let mut d = obj();
+    if NATIVE_PILES {
+        set(&mut d, "round", i32::from(state.round));
+        set(&mut d, "is_elite", state.is_elite);
+    } else {
+        set(&mut d, "wire_version", WIRE_VERSION);
+        // The engine signals combat termination via `is_over`/`player_won`
+        // (the authoritative flags MCTS reads — lethal_detector.rs:214,
+        // value_net.rs:1398), NOT by transitioning `phase` to
+        // `CombatPhase::Resolved`, which is never assigned in the combat loop.
+        // So a player death during the enemy phase (or a victory) leaves
+        // `phase` stuck at `EnemyTurnExec`/`PlayerPlayPhase`, and emitting the
+        // raw phase here would report "EnemyPhase" forever — wire/PyO3 callers
+        // (incl. the C#/Rust parity harness) could never observe combat-over
+        // (sts2-rs-8ukqd: 40/100 parity-fuzz trials diverged on `combat_terminal`
+        // for exactly this — C# enters Defeat/Victory while Rust reported
+        // "EnemyPhase"). Report the resolved phase off the authoritative flags.
+        let phase_str = if state.is_over {
+            if state.player_won {
+                "Victory"
+            } else {
+                "Defeat"
+            }
+        } else {
+            combat_phase_to_str(state.phase)
+        };
+        set(&mut d, "phase", phase_str);
+        set(&mut d, "round", i32::from(state.round));
+        set(&mut d, "side", side_to_str(state.side));
+        set(&mut d, "is_elite", state.is_elite);
+        // Only off their defaults, so a fight's wire without them is unchanged.
+        if state.act_index != 1 {
+            set(&mut d, "act_index", state.act_index);
+        }
+        if state.is_boss {
+            set(&mut d, "is_boss", true);
+        }
+        if state.total_floor != 0 {
+            set(&mut d, "total_floor", i32::from(state.total_floor));
+        }
+        if let Some(f) = state.player.fool.as_deref() {
+            set(&mut d, "fool_state", crate::fool_state::encode(state, f));
+        }
+        // Wire schema uses `turn`, which mirrors `round` in this Rust port
+        // (Python sim splits them; the wire field name predates the merge).
+        set(&mut d, "turn", i32::from(state.round));
+        set(&mut d, "combat_id", 0_i64);
+        // Declare the intent dialect. We emit the engine's own pre-modifier
+        // amounts; the C#/adapter producers emit UI-effective ones and are
+        // inverted on ingest. Saying so explicitly is what keeps a
+        // `state_to_dict` → `state_from_dict` round-trip from subtracting
+        // Strength/Vulnerable that were never added. See
+        // `ParsedState::intent_amounts`.
+        set(&mut d, "intent_amounts", "base");
+
+        // Per-stream RNG cursor (counter = number of public `next_*` reads so
+        // far on that stream). Mirrors C# `RunRngSet.ToSerializable().Counters`
+        // (each `Rng.Counter`), keyed by the `RunRngType` snake_case names so
+        // the two dumps line up field-for-field. This is a *diagnostic*: in a
+        // real-vs-real replay (parity_fuzz / full-run) a counter mismatch is
+        // the exact stream + read-count where the engines desynced — which the
+        // value-only field diff cannot show when the desync is masked by a
+        // constant (e.g. a fixed-HP monster). Cheap to emit, no behavior change.
+        if !POLICY {
+            d.insert("rng_counters".to_owned(), run_rng_counters(state));
+        }
+    }
     // --- player ---
     let mut player = obj();
     set(
@@ -991,8 +1040,10 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
         }
         // GH #1197: Emotion Chip / Mini Regent / Regalite say whether they
         // will fire on their next trigger. Only those three carry the key.
-        if let Some(armed) = sts2_core::relic_effects::relic_armed(state, r) {
-            set(&mut rd, "armed", armed);
+        if !NATIVE_PILES {
+            if let Some(armed) = sts2_core::relic_effects::relic_armed(state, r) {
+                set(&mut rd, "armed", armed);
+            }
         }
         // GH #1922: the icon's state (C# `RelicModel.Status`), as the host's
         // `player.relics[].status` spells it. Omitted while `normal`, so the
@@ -1094,183 +1145,185 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
     if state.combat_log.chains_bound_card_played_this_turn {
         set(&mut player, "bound_card_played_this_turn", true);
     }
-    if state.combat_log.hp_lost_this_turn > 0 {
-        set(&mut player, "hp_lost_this_turn", true);
-    }
-    // GH #1197: per-turn counters the net reads directly. Each only when
-    // non-zero, so a board without them emits the wire it always did; a
-    // missing key means 0. `discards_this_turn` is C#'s `CardDiscardedEntry`
-    // count (MementoMori's multiplier); the type counts are the
-    // `cards_played_this_turn` Attack / Skill buckets.
-    for (key, n) in [
-        (
-            "discards_this_turn",
-            u32::from(state.combat_log.cards_discarded_this_turn),
-        ),
-        (
-            "attacks_played_this_turn",
-            state.player.cards_played_this_turn[CardType::Attack.index()],
-        ),
-        (
-            "skills_played_this_turn",
-            state.player.cards_played_this_turn[CardType::Skill.index()],
-        ),
-    ] {
-        if n > 0 {
-            set(&mut player, key, n);
+    if !NATIVE_PILES {
+        if state.combat_log.hp_lost_this_turn > 0 {
+            set(&mut player, "hp_lost_this_turn", true);
+        }
+        // GH #1197: per-turn counters the net reads directly. Each only when
+        // non-zero, so a board without them emits the wire it always did; a
+        // missing key means 0. `discards_this_turn` is C#'s `CardDiscardedEntry`
+        // count (MementoMori's multiplier); the type counts are the
+        // `cards_played_this_turn` Attack / Skill buckets.
+        for (key, n) in [
+            (
+                "discards_this_turn",
+                u32::from(state.combat_log.cards_discarded_this_turn),
+            ),
+            (
+                "attacks_played_this_turn",
+                state.player.cards_played_this_turn[CardType::Attack.index()],
+            ),
+            (
+                "skills_played_this_turn",
+                state.player.cards_played_this_turn[CardType::Skill.index()],
+            ),
+        ] {
+            if n > 0 {
+                set(&mut player, key, n);
+            }
+        }
+        emit_seat_history(
+            state,
+            &mut player,
+            &state.combat_log,
+            &state.player.powered_hits_by_target_this_turn,
+        );
+        // Murder's multiplier (`state_dict::SeatHistory::cards_drawn_this_combat`).
+        if state.cards_drawn > 0 {
+            set(&mut player, "cards_drawn_this_combat", state.cards_drawn);
+        }
+        // Supermassive's multiplier
+        // (`state_dict::SeatHistory::cards_generated_this_combat`).
+        if state.player.generated_cards_this_combat > 0 {
+            set(
+                &mut player,
+                "cards_generated_this_combat",
+                state.player.generated_cards_this_combat,
+            );
+        }
+
+        // Necrobinder's Osty pet. It lives in `state.creatures` (referenced by
+        // `player.pet_uid`), deliberately *not* in `enemy_uids`, so the encounter
+        // loop below skips it. Emit the `$.player.osty` shape the parser reads
+        // (see `ParsedOsty`: alive/hp/max_hp/block) so downstream consumers — the
+        // workbench Rust backend — can surface the companion the way the C#
+        // backend already does. Name is not part of the wire shape; the consumer
+        // knows the species is Osty.
+        if let Some(osty) = osty_to_value(state, &state.player) {
+            player.insert("osty".to_owned(), osty);
+        }
+        // v0.113.0 Wuppy pet (`$.player.wuppy`, same shape as the Osty). Like
+        // the Osty it is not in `enemy_uids`; its `WuppysLoyaltyPower` is
+        // implied. Absent without one, so every other board emits as before.
+        if let Some(wuppy) = wuppy_to_value(state) {
+            player.insert("wuppy".to_owned(), wuppy);
+        }
+        // v0.113.0 Fool mechanics (`$.player.fool`): arrows, melody, impaled
+        // enemies. Absent unless a Fool mechanic has touched the board.
+        if let Some(f) = fool_to_value(state) {
+            player.insert("fool".to_owned(), f);
+        }
+
+        // Defect orbs. Mirror the C# `CombatPlayState` shape (RunSimulator.cs:
+        // emits `orbs` + `orb_slots` whenever the belt has capacity) so the
+        // workbench renders the orb belt — including its empty slots — for the
+        // Rust backend too. `orbs` is the list of *channelled* (non-`Empty`)
+        // orbs; `orb_slots` is the belt capacity the frontend pads with empties.
+        // `passive`/`evoke` match C#'s `OrbModel.PassiveVal`/`EvokeVal`, which
+        // fold in the player's Focus via `ModifyOrbValue` (Plasma excepted).
+        // The Rust backend emits `<KIND>_ORB.title` loc keys (server.py resolves
+        // them; the C# backend already ships a plain name).
+        // A SIZED belt at 0 (Bulk Up emptied it) is emitted too, as
+        // `orbs: []`/`orb_slots: 0`, so a re-import keeps it at 0 instead of
+        // handing the Defect the lazy 3-slot base back. C# omits the keys at
+        // `Capacity == 0`; the import reads that as the same unsized belt.
+        if state.player.orbs.capacity > 0 || state.player.orbs.sized {
+            let focus = sts2_core::orbs::focus_bonus(state);
+            let lightning_bonus = sts2_core::orbs::lightning_orb_bonus(state);
+            player.insert(
+                "orbs".to_owned(),
+                orbs_to_value(&state.player.orbs, focus, lightning_bonus),
+            );
+            set(
+                &mut player,
+                "orb_slots",
+                i32::from(state.player.orbs.capacity),
+            );
         }
     }
-    emit_seat_history(
-        state,
-        &mut player,
-        &state.combat_log,
-        &state.player.powered_hits_by_target_this_turn,
-    );
-    // Murder's multiplier (`state_dict::SeatHistory::cards_drawn_this_combat`).
-    if state.cards_drawn > 0 {
-        set(&mut player, "cards_drawn_this_combat", state.cards_drawn);
-    }
-    // Supermassive's multiplier
-    // (`state_dict::SeatHistory::cards_generated_this_combat`).
-    if state.player.generated_cards_this_combat > 0 {
-        set(
-            &mut player,
-            "cards_generated_this_combat",
-            state.player.generated_cards_this_combat,
-        );
-    }
-
-    // Necrobinder's Osty pet. It lives in `state.creatures` (referenced by
-    // `player.pet_uid`), deliberately *not* in `enemy_uids`, so the encounter
-    // loop below skips it. Emit the `$.player.osty` shape the parser reads
-    // (see `ParsedOsty`: alive/hp/max_hp/block) so downstream consumers — the
-    // workbench Rust backend — can surface the companion the way the C#
-    // backend already does. Name is not part of the wire shape; the consumer
-    // knows the species is Osty.
-    if let Some(osty) = osty_to_value(state, &state.player) {
-        player.insert("osty".to_owned(), osty);
-    }
-    // v0.113.0 Wuppy pet (`$.player.wuppy`, same shape as the Osty). Like
-    // the Osty it is not in `enemy_uids`; its `WuppysLoyaltyPower` is
-    // implied. Absent without one, so every other board emits as before.
-    if let Some(wuppy) = wuppy_to_value(state) {
-        player.insert("wuppy".to_owned(), wuppy);
-    }
-    // v0.113.0 Fool mechanics (`$.player.fool`): arrows, melody, impaled
-    // enemies. Absent unless a Fool mechanic has touched the board.
-    if let Some(f) = fool_to_value(state) {
-        player.insert("fool".to_owned(), f);
-    }
-
-    // Defect orbs. Mirror the C# `CombatPlayState` shape (RunSimulator.cs:
-    // emits `orbs` + `orb_slots` whenever the belt has capacity) so the
-    // workbench renders the orb belt — including its empty slots — for the
-    // Rust backend too. `orbs` is the list of *channelled* (non-`Empty`)
-    // orbs; `orb_slots` is the belt capacity the frontend pads with empties.
-    // `passive`/`evoke` match C#'s `OrbModel.PassiveVal`/`EvokeVal`, which
-    // fold in the player's Focus via `ModifyOrbValue` (Plasma excepted).
-    // The Rust backend emits `<KIND>_ORB.title` loc keys (server.py resolves
-    // them; the C# backend already ships a plain name).
-    // A SIZED belt at 0 (Bulk Up emptied it) is emitted too, as
-    // `orbs: []`/`orb_slots: 0`, so a re-import keeps it at 0 instead of
-    // handing the Defect the lazy 3-slot base back. C# omits the keys at
-    // `Capacity == 0`; the import reads that as the same unsized belt.
-    if state.player.orbs.capacity > 0 || state.player.orbs.sized {
-        let focus = sts2_core::orbs::focus_bonus(state);
-        let lightning_bonus = sts2_core::orbs::lightning_orb_bonus(state);
-        player.insert(
-            "orbs".to_owned(),
-            orbs_to_value(&state.player.orbs, focus, lightning_bonus),
-        );
-        set(
-            &mut player,
-            "orb_slots",
-            i32::from(state.player.orbs.capacity),
-        );
-    }
-
     d.insert("player".to_owned(), Value::Object(player));
 
     // --- deck ---
     let mut deck = obj();
-    deck.insert(
-        "draw_pile".to_owned(),
-        pile_to_value(state, &state.player.draw, &state.cards, "$.deck.draw_pile")?,
-    );
-    deck.insert(
-        "discard_pile".to_owned(),
-        pile_to_value(
-            state,
-            &state.player.discard,
-            &state.cards,
-            "$.deck.discard_pile",
-        )?,
-    );
-    deck.insert(
-        "hand".to_owned(),
-        pile_to_value(state, &state.player.hand, &state.cards, "$.deck.hand")?,
-    );
-    deck.insert(
-        "exhaust_pile".to_owned(),
-        pile_to_value(
-            state,
-            &state.player.exhaust,
-            &state.cards,
-            "$.deck.exhaust_pile",
-        )?,
-    );
-    // Cards in flight. Emitted only when non-empty, which is only ever
-    // mid-resolution — most notably while a card-select screen the played
-    // card opened is still up. Omitting it dropped that card on every
-    // reconstruction: the choice then resolved with an empty play pile and
-    // the card never reached the discard.
-    if !state.player.play.is_empty() {
+    if !NATIVE_PILES {
         deck.insert(
-            "play_pile".to_owned(),
-            pile_to_value(state, &state.player.play, &state.cards, "$.deck.play_pile")?,
+            "hand".to_owned(),
+            pile_to_value(state, &state.player.hand, &state.cards, "$.deck.hand")?,
         );
-    }
-
-    // master_deck: best-effort — emit as `None` when empty so the
-    // receiver doesn't try to materialise zero entries.
-    if !state.master_deck.is_empty() {
-        let mut md = Vec::with_capacity(state.master_deck.len());
-        for (i, cid) in state.master_deck.iter().enumerate() {
-            let mut entry = obj();
-            set(&mut entry, "id", cid.to_python_name());
-            // master_deck has no per-card uid in the Rust port; emit a
-            // synthetic stable_idx for schema validity.
-            set(&mut entry, "stable_idx", i32::try_from(i).unwrap_or(0));
-            set(&mut entry, "kind", "card");
-            set(&mut entry, "upgraded", false);
-            md.push(Value::Object(entry));
+        deck.insert(
+            "draw_pile".to_owned(),
+            pile_to_value(state, &state.player.draw, &state.cards, "$.deck.draw_pile")?,
+        );
+        deck.insert(
+            "discard_pile".to_owned(),
+            pile_to_value(
+                state,
+                &state.player.discard,
+                &state.cards,
+                "$.deck.discard_pile",
+            )?,
+        );
+        deck.insert(
+            "exhaust_pile".to_owned(),
+            pile_to_value(
+                state,
+                &state.player.exhaust,
+                &state.cards,
+                "$.deck.exhaust_pile",
+            )?,
+        );
+        // Cards in flight. Emitted only when non-empty, which is only ever
+        // mid-resolution — most notably while a card-select screen the played
+        // card opened is still up. Omitting it dropped that card on every
+        // reconstruction: the choice then resolved with an empty play pile and
+        // the card never reached the discard.
+        if !state.player.play.is_empty() {
+            deck.insert(
+                "play_pile".to_owned(),
+                pile_to_value(state, &state.player.play, &state.cards, "$.deck.play_pile")?,
+            );
         }
-        deck.insert("master_deck".to_owned(), Value::Array(md));
-    }
 
-    // Draw-pile knowledge, as indices into the `draw_pile` list emitted
-    // above. Stale pins (uids no longer physically in `draw`) have no
-    // index and are dropped — the same retain-sweep `cards::shuffle` /
-    // `cards::pop_next_card` / `blindfold::canonicalize_unknown_middle`
-    // perform before trusting either list, so dropping them here loses
-    // nothing a consumer would have honored.
-    let pin_indices = |pins: &[CardUid]| -> Vec<usize> {
-        pins.iter()
-            .filter_map(|uid| state.player.draw.iter().position(|d| d == uid))
-            .collect()
-    };
-    let top_idx = pin_indices(&state.player.pinned_top);
-    if !top_idx.is_empty() {
-        set(&mut deck, "pinned_top", top_idx);
-    }
-    let bot_idx = pin_indices(&state.player.pinned_bottom);
-    if !bot_idx.is_empty() {
-        set(&mut deck, "pinned_bottom", bot_idx);
-    }
-    if state.player.deferred_draw_order {
-        set(&mut deck, "deferred_draw_order", true);
-    }
+        // master_deck: best-effort — emit as `None` when empty so the
+        // receiver doesn't try to materialise zero entries.
+        if !POLICY && !state.master_deck.is_empty() {
+            let mut md = Vec::with_capacity(state.master_deck.len());
+            for (i, cid) in state.master_deck.iter().enumerate() {
+                let mut entry = obj();
+                set(&mut entry, "id", cid.to_python_name());
+                // master_deck has no per-card uid in the Rust port; emit a
+                // synthetic stable_idx for schema validity.
+                set(&mut entry, "stable_idx", i32::try_from(i).unwrap_or(0));
+                set(&mut entry, "kind", "card");
+                set(&mut entry, "upgraded", false);
+                md.push(Value::Object(entry));
+            }
+            deck.insert("master_deck".to_owned(), Value::Array(md));
+        }
 
+        // Draw-pile knowledge, as indices into the `draw_pile` list emitted
+        // above. Stale pins (uids no longer physically in `draw`) have no
+        // index and are dropped — the same retain-sweep `cards::shuffle` /
+        // `cards::pop_next_card` / `blindfold::canonicalize_unknown_middle`
+        // perform before trusting either list, so dropping them here loses
+        // nothing a consumer would have honored.
+        let pin_indices = |pins: &[CardUid]| -> Vec<usize> {
+            pins.iter()
+                .filter_map(|uid| state.player.draw.iter().position(|d| d == uid))
+                .collect()
+        };
+        let top_idx = pin_indices(&state.player.pinned_top);
+        if !top_idx.is_empty() {
+            set(&mut deck, "pinned_top", top_idx);
+        }
+        let bot_idx = pin_indices(&state.player.pinned_bottom);
+        if !bot_idx.is_empty() {
+            set(&mut deck, "pinned_bottom", bot_idx);
+        }
+        if state.player.deferred_draw_order {
+            set(&mut deck, "deferred_draw_order", true);
+        }
+    }
     d.insert("deck".to_owned(), Value::Object(deck));
 
     // --- encounter ---
@@ -1345,7 +1398,11 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
         // change here is deliberate.
         let mut intents = Vec::new();
         if let Some(intent) = c.intent {
-            intents.push(intent_to_value(intent, state, CreatureUid(c.id)));
+            intents.push(if NATIVE_PILES {
+                plain_intent::<false>(intent, state, CreatureUid(c.id))
+            } else {
+                intent_to_value(intent, state, CreatureUid(c.id))
+            });
         }
         m.insert("intents".to_owned(), Value::Array(intents));
         m.insert("intent_history".to_owned(), Value::Array(Vec::new()));
@@ -1354,7 +1411,7 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
         // monster dict and ignores this key, so it never reaches the
         // parity diff. `None` when the creature is driven by the
         // species-`roll_intent` path instead of a `MonsterAi`.
-        if let Some(ai) = &c.ai {
+        if let Some(ai) = c.ai.as_ref().filter(|_| !POLICY) {
             set(&mut m, "move_state", ai.current_state_id());
             // The move machine's per-instance state (#1181), which the next
             // roll reads (`CannotRepeat` / `UseOnlyOnce` / cooldowns read the
@@ -1454,6 +1511,9 @@ pub fn combat_state_to_value(state: &CombatState) -> Result<Value, EmitError> {
         enc.push(Value::Object(m));
     }
     d.insert("encounter".to_owned(), Value::Array(enc));
+    if POLICY {
+        return Ok(Value::Object(d));
+    }
 
     // Co-op teammates, in the shape `$.allies` parses. Omitted when solo,
     // so every single-player state emits the dict it always did.
@@ -1945,6 +2005,65 @@ pub fn card_damage_preview(state: &CombatState) -> Vec<BTreeMap<usize, i32>> {
         out.push(entry);
     }
     out
+}
+
+/// Compute both public hand previews while temporarily transferring each card
+/// to the play pile once. The original combat state remains owned by the caller.
+pub fn policy_hand_previews(state: &CombatState) -> (Vec<BTreeMap<usize, i32>>, Vec<Option<i32>>) {
+    policy_hand_previews_mut(&mut state.clone())
+}
+pub fn policy_hand_previews_mut(
+    staged: &mut CombatState,
+) -> (Vec<BTreeMap<usize, i32>>, Vec<Option<i32>>) {
+    let hand = staged.player.hand.clone();
+    let mut damages = Vec::with_capacity(hand.len());
+    let mut blocks = Vec::with_capacity(hand.len());
+    for (i, &uid) in hand.iter().enumerate() {
+        let mut dmg = BTreeMap::new();
+        let mut block = None;
+        if let Some(card) = staged
+            .cards
+            .get(uid.get() as usize - 1)
+            .filter(|c| c.uid == uid)
+            .or_else(|| staged.cards.iter().find(|c| c.uid == uid))
+        {
+            if card.base_damage > 0 || card.base_block > 0 {
+                let moved = staged.player.hand.remove(i);
+                staged.player.play.push(moved);
+                if card.base_damage > 0 {
+                    for (j, target) in staged.enemy_uids.iter().enumerate() {
+                        if staged
+                            .creatures
+                            .iter()
+                            .any(|c| c.id == target.0 && c.current_hp > 0)
+                        {
+                            let n = sts2_core::damage::compute_modified_damage(
+                                staged,
+                                sts2_core::hooks::CreatureRef::Player,
+                                *target,
+                                card.base_damage,
+                                sts2_core::hooks::ValueProps::MOVE,
+                                Some(card.card_id),
+                            );
+                            dmg.insert(j, n);
+                        }
+                    }
+                }
+                if card.base_block > 0 {
+                    let stretch = sts2_core::fool::stretch_preview_state(staged, uid);
+                    block = Some(sts2_core::card_effects::modify_player_block_move(
+                        stretch.as_ref().unwrap_or(staged),
+                        card.base_block,
+                    ));
+                }
+                staged.player.play.pop();
+                staged.player.hand.insert(i, moved);
+            }
+        }
+        damages.push(dmg);
+        blocks.push(block);
+    }
+    (damages, blocks)
 }
 
 /// Read-only block preview for the live hand — the block half of
@@ -4611,6 +4730,36 @@ mod tests {
             s.relics.iter_mut().next().expect("kunai").counter = 2;
             let v = combat_state_to_value(&s).expect("serializes");
             assert_eq!(relic_dict(&v, "KUNAI")["status"], "active");
+        }
+
+        #[test]
+        fn policy_relic_icons_survive_the_native_piles_fast_path() {
+            let mut s = board(GameVersion::V0_111_0);
+            relic(&mut s, RelicKind::Kunai, 1);
+            relic(&mut s, RelicKind::LizardTail, 1);
+            relic(&mut s, RelicKind::EmotionChip, 2);
+
+            for counter in [1, 2] {
+                s.relics.iter_mut().next().expect("kunai").counter = counter;
+                let full = combat_state_to_value(&s).expect("full observation");
+                let policy =
+                    crate::emit::combat::policy_observation(&s).expect("policy observation");
+                let native =
+                    crate::emit::combat::policy_without_piles(&s).expect("native observation");
+                for observation in [&full, &policy, &native] {
+                    assert_eq!(
+                        relic_dict(observation, "KUNAI")
+                            .get("status")
+                            .and_then(Value::as_str),
+                        (counter == 2).then_some("active"),
+                    );
+                    assert_eq!(relic_dict(observation, "LIZARD_TAIL")["status"], "disabled");
+                }
+                for observation in [&full, &policy] {
+                    assert_eq!(relic_dict(observation, "EMOTION_CHIP")["armed"], true);
+                }
+                assert!(relic_dict(&native, "EMOTION_CHIP").get("armed").is_none());
+            }
         }
 
         /// Regalite's once-per-turn latch is a v0.111.0 thing; v0.107.1's

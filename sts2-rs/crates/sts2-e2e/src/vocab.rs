@@ -127,6 +127,7 @@ pub fn enchantment_norm(name: &str) -> String {
 #[derive(Debug)]
 pub struct Vocab {
     idx: HashMap<(Reg, String), u16>,
+    exact: [HashMap<String, u16>; 11],
 }
 
 impl Vocab {
@@ -134,6 +135,7 @@ impl Vocab {
     #[allow(clippy::disallowed_methods)]
     fn parse(text: &str) -> Self {
         let mut idx = HashMap::new();
+        let mut registered = Vec::new();
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with('#') {
@@ -146,9 +148,28 @@ impl Vocab {
             let id: u16 = id.parse().expect("vocab.tsv: id");
             if let Some(r) = Reg::from_name(reg) {
                 idx.insert((r, r.canon(name)), id);
+                registered.push((r, name));
             }
         }
-        Self { idx }
+        let mut exact: [HashMap<String, u16>; 11] = std::array::from_fn(|_| HashMap::new());
+        for (r, raw) in registered {
+            let canonical = r.canon(raw);
+            let resolved = idx[&(r, canonical.clone())];
+            let map = &mut exact[r as usize];
+            map.insert(raw.to_owned(), resolved);
+            // Canonicalization may have a suffix or prefix rule. Only add aliases
+            // with the same value the original table would return for that spelling.
+            if let Some(&value) = idx.get(&(r, r.canon(&canonical))) {
+                map.insert(canonical, value);
+            }
+            if matches!(r, Reg::Relic) {
+                let name = format!("RELIC.{raw}");
+                if let Some(&value) = idx.get(&(r, r.canon(&name))) {
+                    map.insert(name, value);
+                }
+            }
+        }
+        Self { idx, exact }
     }
 
     /// `Vocab.id(registry, name)`: NONE for `None`/empty, `UNK_<registry>`
@@ -157,11 +178,12 @@ impl Vocab {
     pub fn id(&self, reg: Reg, name: Option<&str>) -> u16 {
         match name {
             None | Some("") => NONE_ID,
-            Some(n) => self
-                .idx
-                .get(&(reg, reg.canon(n)))
-                .copied()
-                .unwrap_or_else(|| reg.unk()),
+            Some(n) => self.exact[reg as usize].get(n).copied().unwrap_or_else(|| {
+                self.idx
+                    .get(&(reg, reg.canon(n)))
+                    .copied()
+                    .unwrap_or_else(|| reg.unk())
+            }),
         }
     }
 

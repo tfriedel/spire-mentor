@@ -27,3 +27,8 @@ sts2-srchash = { path = "../sts2-srchash" }
 
 [dev-dependencies]
 flate2 = "1"
+
+[[example]]
+name = "spire_perf"
+crate-type = ["cdylib"]
+required-features = ["sts2-core/mimalloc"]

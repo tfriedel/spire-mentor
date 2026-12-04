@@ -174,6 +174,7 @@ pub struct Table {
     pub names: Vec<String>,
     idx: HashMap<String, i16>,
     norm: Norm,
+    aliases: HashMap<String, i16>,
     /// The UNK row.
     pub unk: i16,
     /// The PAD row (the absent value).
@@ -189,11 +190,23 @@ impl Table {
             idx.entry(norm.apply(n))
                 .or_insert(i16::try_from(i).expect("table fits int16"));
         }
+        let mut aliases = HashMap::new();
+        if !matches!(norm, Norm::Id) {
+            for n in &names {
+                let value = idx[&norm.apply(n)];
+                aliases.insert(n.clone(), value);
+                let upper = n.to_uppercase();
+                if let Some(&v) = idx.get(&norm.apply(&upper)) {
+                    aliases.insert(upper, v);
+                }
+            }
+        }
         let unk = i16::try_from(names.len()).expect("table fits int16");
         Self {
             names,
             idx,
             norm,
+            aliases,
             unk,
             pad: unk + 1,
         }
@@ -208,7 +221,11 @@ impl Table {
     pub fn index(&self, name: &str) -> i16 {
         match self.norm {
             Norm::Id => self.idx.get(name).copied(),
-            n => self.idx.get(&n.apply(name)).copied(),
+            n => self
+                .aliases
+                .get(name)
+                .copied()
+                .or_else(|| self.idx.get(&n.apply(name)).copied()),
         }
         .unwrap_or(self.unk)
     }
@@ -632,22 +649,27 @@ fn hand_extras(hand: &[Value], actions: &[Value]) -> Vec<(f64, f64, f64)> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn state_token(b: &mut B<'_>, obs: &Value, rl2s: &[f32]) {
+fn state_token(
+    b: &mut B<'_>,
+    obs: &Value,
+    rl2s: &[f32],
+    native: Option<&crate::snapshot::native_piles::Piles>,
+) {
     let t = b.new_tok("STATE");
-    let p = get(obs, "player").cloned().unwrap_or(Value::Null);
-    let hp = fz(get(&p, "hp"));
-    let mhp = fz(get(&p, "max_hp")).max(1.0);
+    let p = get(obs, "player").unwrap_or(&Value::Null);
+    let hp = fz(get(p, "hp"));
+    let mhp = fz(get(p, "max_hp")).max(1.0);
     let sc = schema::sc;
     b.set(t, sc("HP_FRAC"), hp / mhp);
     b.set(t, sc("HP"), hp / 100.0);
     b.set(t, sc("MAXHP"), mhp / 100.0);
-    b.set(t, sc("BLOCK"), fz(get(&p, "block")) / 30.0);
-    b.set(t, sc("ENERGY"), fz(get(&p, "energy")) / 5.0);
-    b.set(t, sc("MAXE"), fz(get(&p, "max_energy")) / 5.0);
-    b.set(t, sc("STARS"), fz(get(&p, "stars")) / 5.0);
+    b.set(t, sc("BLOCK"), fz(get(p, "block")) / 30.0);
+    b.set(t, sc("ENERGY"), fz(get(p, "energy")) / 5.0);
+    b.set(t, sc("MAXE"), fz(get(p, "max_energy")) / 5.0);
+    b.set(t, sc("STARS"), fz(get(p, "stars")) / 5.0);
     b.set(t, sc("ROUND"), fz(get(obs, "round")) / 20.0);
     let played = pysum(
-        list_or_empty(&p, "cards_played_this_turn")
+        list_or_empty(p, "cards_played_this_turn")
             .iter()
             .map(|x| fz(Some(x))),
     );
@@ -659,18 +681,30 @@ fn state_token(b: &mut B<'_>, obs: &Value, rl2s: &[f32]) {
                 .map(|cn| fz(cn.as_array().and_then(|a| a.get(1)))),
         )
     };
-    let n_draw = pair_n("draw_unknown")
-        + list_or_empty(obs, "draw_top").len() as f64
-        + list_or_empty(obs, "draw_bottom").len() as f64;
+    let (n_draw, n_disc, n_exh) = if let Some(p) = native {
+        (
+            (p.lengths[0] + p.lengths[3] + p.lengths[4]) as f64,
+            p.lengths[1] as f64,
+            p.lengths[2] as f64,
+        )
+    } else {
+        (
+            pair_n("draw_unknown")
+                + list_or_empty(obs, "draw_top").len() as f64
+                + list_or_empty(obs, "draw_bottom").len() as f64,
+            pair_n("discard"),
+            pair_n("exhaust"),
+        )
+    };
     b.set(
         t,
         sc("N_HAND"),
         list_or_empty(obs, "hand").len() as f64 / 30.0,
     );
     b.set(t, sc("N_DRAW"), n_draw / 30.0);
-    b.set(t, sc("N_DISC"), pair_n("discard") / 30.0);
-    b.set(t, sc("N_EXH"), pair_n("exhaust") / 30.0);
-    b.set(t, sc("POT_SLOTS"), fz(get(&p, "potion_slots")) / 5.0);
+    b.set(t, sc("N_DISC"), n_disc / 30.0);
+    b.set(t, sc("N_EXH"), n_exh / 30.0);
+    b.set(t, sc("POT_SLOTS"), fz(get(p, "potion_slots")) / 5.0);
     let room = get(obs, "room").and_then(Value::as_str).unwrap_or("");
     b.set(t, sc("IS_BOSS"), f64::from(u8::from(room == "boss")));
     b.set(t, sc("IS_ELITE"), f64::from(u8::from(room == "elite")));
@@ -696,41 +730,81 @@ fn state_token(b: &mut B<'_>, obs: &Value, rl2s: &[f32]) {
     b.set(
         t,
         sc("UNBLOCKED"),
-        (inc - fz(get(&p, "block"))).max(0.0) / 50.0,
+        (inc - fz(get(p, "block"))).max(0.0) / 50.0,
     );
     let base = t * SCTX_N_CONT + C_RL2S;
     b.out.cont[base..base + RL2_STATE_DIM].copy_from_slice(&rl2s[..RL2_STATE_DIM]);
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn obs_tokens(b: &mut B<'_>, obs: &Value, actions: &[Value]) {
+fn obs_tokens(
+    b: &mut B<'_>,
+    obs: &Value,
+    actions: &[Value],
+    native: Option<&crate::snapshot::native_piles::Piles>,
+) {
     let hand = list_or_empty(obs, "hand");
     let extras = hand_extras(hand, actions);
     for i in 0..hand.len() {
-        let t = b.new_tok("HAND");
-        b.hand_card(t, hand, i, &extras);
-    }
-    for (sec, pile) in [
-        ("DRAW_UNK", "draw_unknown"),
-        ("DISCARD", "discard"),
-        ("EXHAUST", "exhaust"),
-    ] {
-        for cn in list_or_empty(obs, pile) {
-            let a = cn.as_array().map_or(&[][..], Vec::as_slice);
-            let t = b.new_tok(sec);
-            let c = a.first().cloned().unwrap_or(Value::Null);
-            b.card_feats(t, &c, fz(a.get(1)));
+        if let Some(p) = native {
+            let f = &p.hand[i].face;
+            let t = b.out.sec.len();
+            b.out.cat.extend_from_slice(&f.cat);
+            b.out.cont.extend_from_slice(&f.numbers);
+            b.out.sec.push(schema::sec("HAND"));
+            b.put(t, const { slot("hand_slot") }, &i.to_string());
+            let (playable, damage, block) = extras[i];
+            b.set(t, C_PLAYABLE, playable);
+            b.set(t, C_DMG_PREV, damage);
+            b.set(t, C_BLK_PREV, block);
+        } else {
+            let t = b.new_tok("HAND");
+            b.hand_card(t, hand, i, &extras);
         }
     }
-    for (sec, pile) in [("DRAW_TOP", "draw_top"), ("DRAW_BOT", "draw_bottom")] {
-        for (r, c) in list_or_empty(obs, pile).iter().enumerate() {
-            let t = b.new_tok(sec);
-            b.card_feats(t, c, (r + 1) as f64);
+    if let Some(p) = native {
+        for (g, section) in [
+            "DRAW_UNK", "DISCARD", "EXHAUST", "DRAW_TOP", "DRAW_BOT", "PLAY",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (rank, (encoded, multiplicity)) in p.groups[g].iter().enumerate() {
+                let t = b.out.sec.len();
+                b.out.cat.extend_from_slice(&encoded.cat);
+                b.out.cont.extend_from_slice(&encoded.numbers);
+                b.out.sec.push(schema::sec(section));
+                let cnt = match g {
+                    0..=2 => *multiplicity,
+                    3 | 4 => rank + 1,
+                    _ => 0,
+                };
+                b.set(t, C_COUNT, cnt as f64 / 5.0);
+            }
         }
-    }
-    for c in list_or_empty(obs, "play") {
-        let t = b.new_tok("PLAY");
-        b.card_feats(t, c, 0.0);
+    } else {
+        for (sec, pile) in [
+            ("DRAW_UNK", "draw_unknown"),
+            ("DISCARD", "discard"),
+            ("EXHAUST", "exhaust"),
+        ] {
+            for cn in list_or_empty(obs, pile) {
+                let a = cn.as_array().map_or(&[][..], Vec::as_slice);
+                let t = b.new_tok(sec);
+                let c = a.first().unwrap_or(&Value::Null);
+                b.card_feats(t, c, fz(a.get(1)));
+            }
+        }
+        for (sec, pile) in [("DRAW_TOP", "draw_top"), ("DRAW_BOT", "draw_bottom")] {
+            for (r, c) in list_or_empty(obs, pile).iter().enumerate() {
+                let t = b.new_tok(sec);
+                b.card_feats(t, c, (r + 1) as f64);
+            }
+        }
+        for c in list_or_empty(obs, "play") {
+            let t = b.new_tok("PLAY");
+            b.card_feats(t, c, 0.0);
+        }
     }
     for r in list_or_empty(obs, "relics") {
         let t = b.new_tok("RELIC");
@@ -843,7 +917,7 @@ fn target<'v>(b: &mut B<'_>, t: usize, obs: &'v Value, ti: Option<&Value>) -> Op
 #[allow(clippy::cast_precision_loss)]
 fn action_tokens(b: &mut B<'_>, obs: &Value, actions: &[Value], rl2: &Rl2) {
     let hand = list_or_empty(obs, "hand");
-    let extras = hand_extras(hand, actions);
+
     let ch = get(obs, "choice").filter(|c| !c.is_null());
     for (k, a) in actions.iter().enumerate() {
         let kind = get(a, "action").and_then(Value::as_str).unwrap_or("");
@@ -853,7 +927,17 @@ fn action_tokens(b: &mut B<'_>, obs: &Value, actions: &[Value], rl2: &Rl2) {
             t = b.new_tok("ACT_PLAY");
             let i = get(a, "card_index").and_then(py_int).unwrap_or(0);
             let iu = usize::try_from(i).unwrap_or(usize::MAX);
-            b.hand_card(t, hand, iu, &extras);
+            if iu < hand.len() {
+                let source = iu + 1; // STATE is first; hand tokens follow in display order.
+                b.out.cat.copy_within(
+                    source * SCTX_N_CAT..(source + 1) * SCTX_N_CAT,
+                    t * SCTX_N_CAT,
+                );
+                b.out.cont.copy_within(
+                    source * SCTX_N_CONT..(source + 1) * SCTX_N_CONT,
+                    t * SCTX_N_CONT,
+                );
+            }
             if target(b, t, obs, get(a, "target_index")).is_some() {
                 let key = get(a, "target_index")
                     .and_then(py_int)
@@ -925,6 +1009,23 @@ fn action_tokens(b: &mut B<'_>, obs: &Value, actions: &[Value], rl2: &Rl2) {
 ///
 /// `rl2` is not aligned with `actions`.
 pub fn tokens(obs: &Value, actions: &[Value], rl2: &Rl2) -> Result<SctxTokens, String> {
+    tokens_native(obs, actions, rl2, None)
+}
+pub(crate) fn card_template(card: &Value) -> (Vec<i16>, Vec<f32>) {
+    let mut b = B {
+        v: vocab(),
+        out: SctxTokens::default(),
+    };
+    let t = b.new_tok("HAND");
+    b.card_feats(t, card, 0.0);
+    (b.out.cat, b.out.cont)
+}
+pub(crate) fn tokens_native(
+    obs: &Value,
+    actions: &[Value],
+    rl2: &Rl2,
+    native: Option<&crate::snapshot::native_piles::Piles>,
+) -> Result<SctxTokens, String> {
     if rl2.keys.len() != actions.len() || rl2.x.len() != actions.len() {
         return Err(format!(
             "rl2feat is not aligned with actions ({} keys, {} actions)",
@@ -936,8 +1037,8 @@ pub fn tokens(obs: &Value, actions: &[Value], rl2: &Rl2) -> Result<SctxTokens, S
         v: vocab(),
         out: SctxTokens::default(),
     };
-    state_token(&mut b, obs, &rl2.state);
-    obs_tokens(&mut b, obs, actions);
+    state_token(&mut b, obs, &rl2.state, native);
+    obs_tokens(&mut b, obs, actions, native);
     action_tokens(&mut b, obs, actions, rl2);
     b.out.n_act = actions.len();
     Ok(b.out)

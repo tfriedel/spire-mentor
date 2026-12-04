@@ -1,0 +1,41 @@
+{
+  "lanes": 3000,
+  "workers": 12,
+  "chunk": 32,
+  "target": 768,
+  "minimum": 600,
+  "wait_us": 100,
+  "selective_margin": 0.9999798871501516,
+  "engine": "spire_perf.dll",
+  "combat_weights": "combat_experts.bin",
+  "fused_projection": true,
+  "policies": {
+    "selective": {
+      "workers": 14,
+      "chunk": 16,
+      "target": 512,
+      "minimum": 384,
+      "lanes": 2000,
+      "host_priority": 0
+    },
+    "rollout": {
+      "workers": 16,
+      "chunk": 8,
+      "target": 640,
+      "minimum": 480,
+      "lanes": 2000,
+      "host_priority": 0
+    },
+    "sprint": {
+      "lanes": 2000,
+      "workers": 16,
+      "chunk": 8,
+      "target": 640,
+      "minimum": 480,
+      "host_priority": 0,
+      "auxiliary_weights": "choice_rollout.bin",
+      "lazy_gpu": true
+    }
+  },
+  "host_priority": 1
+}

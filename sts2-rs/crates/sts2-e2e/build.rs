@@ -5,5 +5,6 @@
 //! into the extension; see sts2-core/build.rs for the rationale.
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(record_profile)");
     sts2_srchash::emit_build_stamp("sts2-e2e", "STS2_E2E_SRC_HASH");
 }

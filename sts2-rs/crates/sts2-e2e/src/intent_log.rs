@@ -81,13 +81,21 @@ impl IntentLog {
         for m in list_or_empty(snap, "enemies") {
             let eid = eid_key(m);
             let kind = get_null(m, "kind");
-            if self.species.get(&eid).is_some_and(|k| *k != kind) {
-                self.log.insert(eid.clone(), Vec::new());
-                self.resets += 1;
-            }
-            self.species.insert(eid.clone(), kind);
-            self.log.entry(eid).or_default().push((rnd, head_intent(m)));
+            self.record(rnd, eid, kind, head_intent(m));
         }
+    }
+
+    pub(crate) fn record(&mut self, round: i64, eid: String, kind: Value, head: Value) {
+        if self
+            .species
+            .get(&eid)
+            .is_some_and(|previous| *previous != kind)
+        {
+            self.log.remove(&eid);
+            self.resets += 1;
+        }
+        self.species.insert(eid.clone(), kind);
+        self.log.entry(eid).or_default().push((round, head));
     }
 
     /// Follow the enemies through a rebuild that renamed their uids

@@ -42,17 +42,27 @@ fn write_value(out: &mut String, v: &Value) {
             out.push(']');
         }
         Value::Object(m) => {
-            let mut keys: Vec<&String> = m.keys().collect();
-            // Python sorts str keys by code point; UTF-8 byte order is the same.
-            keys.sort();
             out.push('{');
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
+            let mut first = true;
+            let mut emit = |k: &String, item: &Value| {
+                if !first {
                     out.push_str(", ");
                 }
+                first = false;
                 write_str(out, k);
                 out.push_str(": ");
-                write_value(out, &m[k]);
+                write_value(out, item);
+            };
+            if m.keys().is_sorted() {
+                for (k, item) in m {
+                    emit(k, item);
+                }
+            } else {
+                let mut pairs: Vec<_> = m.iter().collect();
+                pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (k, item) in pairs {
+                    emit(k, item);
+                }
             }
             out.push('}');
         }
@@ -60,6 +70,15 @@ fn write_value(out: &mut String, v: &Value) {
 }
 
 fn write_str(out: &mut String, s: &str) {
+    if s.as_bytes()
+        .iter()
+        .all(|&c| (0x20..=0x7e).contains(&c) && c != b'"' && c != 92)
+    {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     out.push('"');
     for ch in s.chars() {
         match ch {
