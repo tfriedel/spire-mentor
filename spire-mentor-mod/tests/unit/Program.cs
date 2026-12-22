@@ -1065,6 +1065,24 @@ Check("screen: run snapshot", BugReportDump.ScreenOf(new Dictionary<string, obje
     Check("autobattle: later chip title", Autobattle.Chip("autobattle:2", Snap(), Snap(floor: 7), 3).Title,
         "Since your last stop — floor 7");
     Check("autobattle: chip kind", first.Kind, Autobattle.ChipKind);
+
+    // "Start runs in Autobattle": once per run, and never behind the player's back.
+    var start = new AutobattleRunStart();
+    string Start(string? run, bool setting = true, bool coachOn = true, bool playing = false) =>
+        start.ShouldStart(run, setting, coachOn, playing).ToString();
+    Check("autobattle at run start: no run yet", Start(null), "False");
+    Check("autobattle at run start: a new run starts in it", Start("run 1"), "True");
+    Check("autobattle at run start: the next tick leaves it alone", Start("run 1"), "False");
+    Check("autobattle at run start: between runs", Start(null), "False");
+    Check("autobattle at run start: a rewind or Continue does not switch it back on", Start("run 1"), "False");
+    Check("autobattle at run start: the next run starts in it again", Start("run 2"), "True");
+    Check("autobattle at run start: back to an earlier run", Start("run 1"), "False");
+    Check("autobattle at run start: setting off", Start("run 3", setting: false), "False");
+    Check("autobattle at run start: ticked mid-run, it waits for the next run", Start("run 3"), "False");
+    Check("autobattle at run start: coach off", Start("run 4", coachOn: false), "False");
+    Check("autobattle at run start: coach switched on mid-run", Start("run 4"), "False");
+    Check("autobattle at run start: F7 carried over stays F7", Start("run 5", playing: true), "False");
+    Check("autobattle at run start: F7 stopped mid-run", Start("run 5"), "False");
 }
 
 // Speed hotkeys step in whole speeds; autobattle raises 1x to 2x and only 1x.

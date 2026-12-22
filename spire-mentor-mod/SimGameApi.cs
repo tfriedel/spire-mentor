@@ -130,6 +130,18 @@ internal static class SimGameApi
     /// </summary>
     public static object RunSeed(RunRngSet rng) => RunSeedProperty.GetValue(rng)!;
 
+    private static readonly FieldInfo? RunStartTimeField =
+        AccessTools.Field(typeof(RunManager), "_startTime");
+
+    /// <summary>
+    /// The same string for one run however often it is reloaded: its start
+    /// time (what SimSnapshots keys a run by; the live value is private) plus
+    /// its seed, which alone still tells runs apart on a build without the
+    /// field.
+    /// </summary>
+    public static string RunIdentity(RunState runState) =>
+        $"{RunStartTimeField?.GetValue(RunManager.Instance)}|{runState.Rng.StringSeed}";
+
     /// <summary>How many values the stream has produced.</summary>
     public static int Counter(Rng rng) =>
         (int)(CounterProperty != null ? CounterProperty.GetValue(rng)! : CounterField!.GetValue(rng)!);
