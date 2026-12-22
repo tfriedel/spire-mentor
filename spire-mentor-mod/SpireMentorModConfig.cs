@@ -193,6 +193,12 @@ public sealed class SpireMentorModConfig : SimpleModConfig
     /// with a small ✓ (default off: silence on good play).</summary>
     public static bool CoachShowGoodTurns { get; set; } = false;
 
+    /// <summary>Every run starts in autobattle, as if Shift+F7 were pressed
+    /// when it goes live (SimAdvisor.StartRunInAutobattle): the AI plays the
+    /// fights, every run-level decision stays the player's. Once per run, and
+    /// only with the coach on; default off, so nothing plays unasked.</summary>
+    public static bool AutobattleAtRunStart { get; set; } = false;
+
     // No advisor-brain setting: Instinct is the only brain a player gets, with
     // the search as its fallback (AdvisorBrainRules). 0.11.7 and older saved
     // the Search / Instinct switch here as `AdvisorBrain`; BaseLib skips a
@@ -300,6 +306,7 @@ public sealed class SpireMentorModConfig : SimpleModConfig
         AddRow(optionContainer, L10n.T("Turn the coach on when the game starts"), nameof(CoachOnAtLaunch), CreateRawTickboxControl);
         AddRow(optionContainer, L10n.T("Start in Coach style (untick: Hints)"), nameof(StartInCoachStyle), CreateRawTickboxControl);
         AddRow(optionContainer, L10n.T("Coach: also mark good turns with ✓"), nameof(CoachShowGoodTurns), CreateRawTickboxControl);
+        AddRow(optionContainer, L10n.T("Start runs in Autobattle (the AI plays the fights)"), nameof(AutobattleAtRunStart), CreateRawTickboxControl);
         AddRow(optionContainer, L10n.T("Game speed"), nameof(GameSpeed), CreateRawSliderControl);
 
         optionContainer.AddChild(CreateSectionHeader(L10n.T("HUD")));
@@ -363,6 +370,7 @@ public sealed class SpireMentorModConfig : SimpleModConfig
             cfg.AddLiveRow(container, L10n.T("Coach on when the game starts"), nameof(CoachOnAtLaunch), cfg.CreateRawTickboxControl);
             cfg.AddLiveRow(container, L10n.T("Start in Coach style (untick: Hints)"), nameof(StartInCoachStyle), cfg.CreateRawTickboxControl);
             cfg.AddLiveRow(container, L10n.T("Coach: also mark good turns with ✓"), nameof(CoachShowGoodTurns), cfg.CreateRawTickboxControl);
+            cfg.AddLiveRow(container, L10n.T("Start runs in Autobattle (the AI plays the fights)"), nameof(AutobattleAtRunStart), cfg.CreateRawTickboxControl);
             cfg.AddLiveRow(container, L10n.T("Game speed"), nameof(GameSpeed), cfg.CreateRawSliderControl);
             cfg.AddLiveRow(container, L10n.T("Show HUD"), nameof(ShowHud), cfg.CreateRawTickboxControl);
             cfg.AddLiveRow(container, L10n.T("Show ranked moves"), nameof(ShowRankedList), cfg.CreateRawTickboxControl);

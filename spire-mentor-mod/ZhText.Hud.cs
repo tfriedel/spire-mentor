@@ -121,6 +121,7 @@ internal static partial class ZhText
         ("Bug report site (blank = default)", "问题报告站点（留空 = 默认）"),
         ("Co-op AI partners (experimental)", "合作 AI 队友（实验性）"),
         ("Coach on when the game starts", "游戏启动时开启教练"),
+        ("Start runs in Autobattle (the AI plays the fights)", "每局开始时开启自动战斗（AI 负责战斗）"),
         ("Coach: also mark good turns with ✓", "教练：好的回合也用 ✓ 标记"),
         ("F8   AI on / off (from autopilot: take the controls back)\nF5   Coach style: peek at the AI's next pick\nF6   let the AI take just this one decision\nShift+F6   co-op: a waiting AI partner plays its turn now\nF7   let the AI keep playing until you stop it\nShift+F7   autobattle: the AI fights, you make the run's decisions\nF4   show / hide the HUD          Ctrl+L action log\nF9 / F10   game speed down / up (1x-8x)   F1   help\nCtrl+H   hide / show all the mod's panels\nCtrl+Shift+B   report a bug (asks for a note, sends only on Send)", "F8   开 / 关 AI（自动驾驶时：收回控制权）\nF5   教练模式：偷看 AI 的下一个选择\nF6   让 AI 只做这一个决策\nShift+F6   合作：让等待中的 AI 队友立即行动\nF7   让 AI 一直游玩直到你停止它\nShift+F7   自动战斗：AI 负责战斗，你做出本局的决策\nF4   显示 / 隐藏 HUD          Ctrl+L   行动日志\nF9 / F10   降低 / 提高游戏速度（1x-8x）   F1   帮助\nCtrl+H   隐藏 / 显示模组的所有面板\nCtrl+Shift+B   报告问题（会要求填写说明，仅在点击发送时发送）"),
         ("Game speed", "游戏速度"),

@@ -22,6 +22,26 @@ using System.Linq;
 
 namespace SpireMentor;
 
+/// <summary>
+/// "Start runs in Autobattle" (SpireMentorModConfig.AutobattleAtRunStart):
+/// decides, once per run and launch, whether a run that just went live starts
+/// with autobattle on. A run counts as seen the first time it is live,
+/// whatever the setting and the mode were, so nothing later in it -- a rewind,
+/// Save &amp; Quit and Continue, F8 off and on, ticking the setting mid-run --
+/// can start the AI playing, least of all after the player switched it off.
+/// </summary>
+internal sealed class AutobattleRunStart
+{
+    private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+
+    /// <summary>True when autobattle should be switched on now.
+    /// <paramref name="run"/> identifies the live run (null: none, or not
+    /// ready yet); <paramref name="alreadyPlaying"/> is F7 or autobattle
+    /// carried over from the run before, which stays as the player left it.</summary>
+    public bool ShouldStart(string? run, bool setting, bool coachOn, bool alreadyPlaying) =>
+        run != null && _seen.Add(run) && setting && coachOn && !alreadyPlaying;
+}
+
 /// <summary>The run-level state at one autobattle stop. Every field may be
 /// missing (null / empty) rather than breaking the autobattle.</summary>
 internal sealed record AutobattleSnapshot(

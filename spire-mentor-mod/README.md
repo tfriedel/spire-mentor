@@ -295,7 +295,10 @@ a co-op benchmark can flip.
   inside a fight wait for your move too, instead of stopping autoplay. F7
   stops it like any autoplay. Switching it on at 1x raises the speed to 2x;
   any other speed is yours and stays. Switching it off puts 1x back, unless
-  you changed the speed in between.
+  you changed the speed in between. The setting **Start runs in Autobattle**
+  (off by default) switches it on by itself when a run starts or is continued
+  after a launch, with the coach on. It does so once per run: switched off, it
+  stays off for that run, rewinds and Continue included.
 - **Rewind** (`SimSnapshots.cs` / `SimRestore.cs` / `SimCombatUndo.cs`) —
   the mod snapshots every game save (room entry + post-combat) under
   `%LOCALAPPDATA%\SpireMentor\snapshots\` and can reload any of them

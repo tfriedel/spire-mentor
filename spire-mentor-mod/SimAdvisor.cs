@@ -390,6 +390,9 @@ internal sealed class SimAdvisor
     /// <summary>Autobattle is on (the toolbar's label).</summary>
     public bool AutobattleOn => _autobattle;
 
+    /// <summary>Which runs already had their "Start runs in Autobattle" moment.</summary>
+    private readonly AutobattleRunStart _autobattleRunStart = new();
+
     // Runaway guard. A screen choice that does not change the screen is not
     // idempotent in general: on the deck-select screens each repeat SELECTS
     // ANOTHER CARD, and a broken confirm turned that into 59 consecutive
@@ -608,6 +611,7 @@ internal sealed class SimAdvisor
 
     private void PollScreen()
     {
+        StartRunInAutobattle();
         if (SimRuntime.Mode != SimMode.Advisor)
         {
             return;
@@ -2673,6 +2677,42 @@ internal sealed class SimAdvisor
         // card reward the player is meant to pick. Fresh advice goes through
         // the hold below like every other decision.
         ScheduleAdvice();
+    }
+
+    /// <summary>
+    /// The "Start runs in Autobattle" setting: switch autobattle on, as
+    /// Shift+F7 does, when a run goes live (AutobattleRunStart: once per run).
+    /// Called on every poll tick in every mode, because a run that starts with
+    /// the coach off counts as seen too. The advisor_autoplay harness arms
+    /// its own autoplay and is left alone. Main thread.
+    /// </summary>
+    private void StartRunInAutobattle()
+    {
+        try
+        {
+            if (Unattended)
+            {
+                return;
+            }
+            RunState? runState = RunManager.Instance.DebugOnlyGetState();
+            // The state exists before the first room does; same condition
+            // SimAdvisorAutoplay waits on.
+            bool live = runState?.CurrentRoom is { } room && room.RoomType != RoomType.Unassigned;
+            if (!_autobattleRunStart.ShouldStart(
+                    live ? SimGameApi.RunIdentity(runState!) : null,
+                    SpireMentorModConfig.AutobattleAtRunStart,
+                    coachOn: SimRuntime.Mode == SimMode.Advisor,
+                    alreadyPlaying: _autoPlay))
+            {
+                return;
+            }
+            Logger.Log("[SimAdvisor] Run started in autobattle (settings: \"Start runs in Autobattle\").");
+            ToggleAutobattle();
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[SimAdvisor] Start in autobattle: {ex.Message}");
+        }
     }
 
     /// <summary>
